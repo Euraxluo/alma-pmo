@@ -1,0 +1,15 @@
+{
+  "name": "alma-pmo",
+  "version": "3.2.1",
+  "runtime_schema": 3,
+  "pmo": {
+    "slug": "pmo",
+    "name": "alma-pmo",
+    "avatar": "📋",
+    "color": "#9a6374",
+    "description": "alma-pmo，负责项目创建、多仓开发、看板与工作树、评审、EVIDENCE 验收和交付协调。"
+  },
+  "soul_template": "references/pmo-soul.md",
+  "routing_template": "references/alma-routing.md",
+  "setup_guide": "references/pmo-setup.md"
+}

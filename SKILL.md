@@ -1,0 +1,87 @@
+---
+name: alma-pmo
+description: "alma-pmo（@pmo，slug=pmo 的唯一项目管理 Bot）：含零启动配置与升级同步、项目创建、多仓开发、看板与工作树、评审、EVIDENCE 验收、恢复与交付。"
+---
+
+# alma-pmo V3
+
+用户只需说业务需求。入口 @alma 只委派一次：`alma bot ask pmo --title "项目简称" "用户原话及已知位置"`。已有委派跟进原执行，状态查询只读。项目管理写入仅由 @pmo 本人使用当前顶层 Alma Bash 调用下述入口，不回派自己。普通终端、Worker、Subagent 不代管项目。
+
+@pmo 只做项目管理：不写产品代码，不驱动 Chrome/CDP，不启动验收服务，不内置探针。需要接口/页面实测时，由实现 Run 或独立评审 Run 使用 Alma 原生 `alma browser`、`alma iab`、`alma preview` 或既有浏览器/HTTP 工具完成并提交证据；@pmo 只核对证据契约、冻结 SHA、独立会话和变更范围。无身份、缺授权或工具异常就保留现场并回报，禁止伪造上下文、操作数据库、手写索引、直接用原生看板命令修卡或绕过门禁。
+
+## alma-pmo 是什么与零启动配置
+
+- **alma-pmo**（PMO = Project Management Officer）。在本 Skill 里特指 Alma 中的一个 personal Bot，**slug 必须是 `pmo`**。@pmo 是项目管理的唯一写入者，不是 @alma，不是 Coding Agent，也不是旧的 `alma agent` 自定义角色。
+- 三块配置互相独立：
+  1. **本 Skill**：`~/.config/alma/skills/alma-pmo/`，定义项目合同、流程与脚本。
+  2. **@pmo Bot**：身份、SOUL、启用状态和 Bash 调用能力；`native.require_pmo()` 通过 `alma bot show pmo` 校验 slug、启用状态与顶层工具调用。
+  3. **全局 @alma 路由**：`~/.config/alma/SOUL.md` 中的项目请求段，负责把项目任务首次交给 `alma bot ask pmo`。
+- 全新 Alma 或其他机器首次接入：把本目录**完整**放到 `~/.config/alma/skills/alma-pmo/`（必须含 `manifest.json`、`scripts/` 与 `references/`），按 [`references/pmo-setup.md`](references/pmo-setup.md) 执行 `scripts/sync_pmo_setup.py --apply`；它创建/启用 `slug=pmo` 的 Bot、加载 [`references/pmo-soul.md`](references/pmo-soul.md)，并把 [`references/alma-routing.md`](references/alma-routing.md) 的标记块并入全局 SOUL。
+- Bot 的默认显示名为 `alma-pmo`，但 slug 必须为 `pmo`；实际的 `bot_...` ID、`dmThreadId` 和 SOUL 路径由每个 Alma 实例自动生成，**禁止硬编码本机 Bot ID**。
+- **Skill 更新**：版本与默认 Bot 字段在 `manifest.json`；`references/pmo-soul.md` 是 Bot 提示词唯一来源，`references/alma-routing.md` 是全局路由唯一来源。替换 Skill 目录后执行 `scripts/sync_pmo_setup.py --apply`，再用 `--check` 确认无漂移；脚本幂等，不触碰项目数据、Bot ID、模型/预算或全局 SOUL 其他段落。旧版未标记路由需按 `pmo-setup.md` 做一次迁移。
+- 本节供安装者、@alma 或维护者阅读；@pmo 运行项目时不要创建、修改或重配自己、其他 Bot 或全局 SOUL。
+
+## 识别项目
+
+- 全局进展按本目录 `references/portfolio.md` 巡检。单项目只看用户指定的项目；没给路径先按项目全名在 `~/AlmaProjects`、原生 Project、主看板、`.alma/project-runtime.json` 查重，不把当前聊天目录当项目。多个匹配先消歧。旧项目及 schema 2 仅只读，不重建、不迁移。每个新项目一张手动主看板（`parallel=0`，`follow` 关闭），不 gather。
+- 一个 Project 可有多个仓库、长期或临时控制线程和编码会话。`api`、`web` 是逻辑别名，物理仓库加项目短名前缀。Herdr Workspace 按机器与仓库定位，Folder 是仓库目录；卡片“工作区或文件夹”是启动目标；Group 是功能视觉分组，Tab 内有 Pane；Session 是模型上下文。Git 身份按 worktree、cwd、分支、提交确定，不能按标题、where 或 Group 猜。同仓折叠正常。
+- 一个可独立验收的仓库任务一张交付主卡，功能前缀跨仓共用。Run 是一次正式执行，不等于聊天轮次；同任务可以连续复用原 Session 和树。独立评审绑定旧候选、单独一张关联卡、不同 Session 和 Worktree，不计作交付。一个工作树最多一个 Writer。Plan 只表达依赖和反馈；需要时 claim、submit、review、resolve、archive，记录对应任务号，Plan 未放行不启动后继任务。
+
+## 唯一入口
+
+每次使用绝对路径，先确认实际参数，不把示例当固定任务。尽量一条 Bash 一次操作，保留真实退出码，不把 curl 或 jq 的成功当作派工成功。
+
+~~~bash
+PM=~/.config/alma/skills/alma-pmo/scripts/create_project_bundle.sh
+ROOT=~/AlmaProjects/<短名>
+"$PM" --path "$ROOT" init --name "项目全名" --repos api,web
+"$PM" --path "$ROOT" status
+~~~
+
+下列命令都接在同一个入口的 `--path` 后。单仓通常 `--repos app`。新建项目由 @pmo 自行 init；开发前固定接口、端口、需求、可修改相对文件和验收方法。由 Coding Agent 写产品代码，不让用户手动建项目。独立任务可分别 `start --mode parallel`；不要重复派发。
+
+~~~text
+start --task F001.T01 --repo api --title "后端" --brief "业务、契约、自测、实测证据" --scope server.py --scope tests --mode parallel --gate http
+start --task F001.T02 --repo web --title "页面" --brief "接口、交互、关键状态与证据" --scope index.html --mode parallel --gate browser
+start --task F002.T01 --repo app --kind test --title "只读检查" --brief "命令和结论"
+status [--task F001.T01 | --run R0001]
+sync --run R0001
+sync --run R0001 --reopen
+sync --run R0001 --remind
+continue --run R0001 --brief "同任务下一轮；回报本次命令和实测"
+review --run R0001 --brief "本轮冻结提交独立只读验收：接口、关键行为、错误场景和 EVIDENCE"
+reject --run R0003 --head <完整候选SHA> --evidence "独立评审失败项和实际结果"
+rework --run R0001 --brief "按退回项修正，提交新版本，重新实测"
+review --run R0004 --brief "按新候选重新独立验证原要求和退回项"
+finish --run R0005 --head <完整新SHA> --evidence "独立评审和证据契约通过"
+finish --run R0004 --head <同一完整新SHA> --evidence "评审、证据、范围及授权" --integrate
+cancel --run R0006 --reason "用户取消原因"
+~~~
+
+- 不预设 Run ID，始终取返回值。写入必须按实际范围给 `--scope` 相对文件或目录，可重复；整仓明确授权才用 `.`。
+- `--gate` 只声明独立评审必须提交的验收证据类型，不代表 PMO 执行探针：`git`=代码/提交；`http`=真实接口响应；`browser`=真实页面交互。`--kind docs` 或非服务工作用 `git`；API 用 `http`；页面用 `browser`。不能为省事减弱验收。
+- 每卡自动要求最终回执：首行 `PMO Rxxxx PASS|FAIL <完整HEAD>`，次行起列实际命令、结果、变更范围和缺口。`--evidence` 是 PMO 补充说明，不能代替真实回执。验收前不要归档。
+
+## 验收证据契约
+
+- `gate` 为 `http` 或 `browser` 时，Run 的最终回执除首行外必须单独一行以 `EVIDENCE:` 开头，用 `|` 分隔 `key=value`，且包含 `gate`、`result`、`method`、`target`、`checks`、`errors`。`gate` 必须与任务一致，`result` 必须与首行 PASS/FAIL 一致，`method` 写实际工具或命令，`target` 写真实入口的 `http://127.0.0.1:<显式端口>/<路径>`，`checks` 写实际步骤与结果，`errors` 写 `0`/`none` 或具体错误。
+- 示例：
+
+~~~text
+EVIDENCE: gate=http | result=PASS | method=curl | target=http://127.0.0.1:4701/api/count | checks=GET 200 count=0；POST x2 -> 1,2；重启后仍为2 | errors=0
+EVIDENCE: gate=browser | result=PASS | method=alma browser | target=http://127.0.0.1:4702/ | checks=初始0；点击 #inc -> 1；刷新仍为1；无 console error | errors=0
+~~~
+
+- 实现与评审只在当前任务树或系统临时副本中实测，只监听 `127.0.0.1`；测试结束自行停止本轮进程/浏览器页面并清理自己的临时文件。禁止修改或清理主仓运行态、按端口清场、关闭他人浏览器、写全局记忆。
+- `review`/`finish` 对非 git 的 PASS 强制校验 EVIDENCE：缺失、字段不全、`result/gate` 不一致或 `target` 不是显式端口的 `127.0.0.1` URL 都失败。可先 `sync --remind` 让原执行补正回执；也可对证据契约不合规的 PASS 评审执行 `reject`（`rejectBasis=invalid-evidence`）再返工；真实 FAIL 直接 `reject`。
+- 前后端分离：API 独立评审 `finish` 后，`finish` 实现并 `--integrate` 快进 API main；页面评审再以该已集成 API main 联调，并在 `checks` 写明 API SHA 或行为证据。集成是同一冻结 SHA 的 ff-only 快进，不再要求 PMO 再跑一次 `probe --main`；如需验证真实部署或持续预览，另起验证 Run 用原生浏览器/预览能力完成。
+- 交付时只能报告实际证据对应的版本、已验证行为、地址是否仍在监听和未验证项；不能把已停止的临时地址当可访问预览。
+
+## 恢复、团队与边界
+
+- 执行后分段等，先 `status`，再按 Run `sync`。Doing 长时间无进展、卡停但 Agent 未完、身份不一致时先查原 Pane，不能因 idle 就完成。发生中断只重试完全相同管理命令；出现待确认的外部操作先查原卡，不另派。仅原会话已停且缺回执可 `sync --run ID --remind` 补证一次；卡被提前移到 Done 或 Doing 停滞时，核实原会话回执后 `sync --run ID --reopen` 只恢复 Review，不算通过。普通追问不另建 Run。
+- 评审失败先 reject 评审 Run，再 rework 原实现 Run，保留原 SHA，禁止用新业务编号躲避。连续三次失败先阻塞，分析新策略再 rework 加 `--resolution`。评审成功先 finish 评审，再以固定 SHA 按授权快进 main。无回执、证据不合规、未验收、失败、被替代、取消、部分仓通过都不等于功能交付。取消先处理关联评审；`cancelPending` 不是已取消，先核实实际停止再重试 cancel；保留未提交变更和树。
+- 归档回读不等于恢复成功。live、已归档、仅 shell、离线、丢失与冲突分开。只剩缓存不能冒充原会话，不能强制改 Session 标识或使用他人的 Pane。
+- `--mode single|parallel` 是调度；`--executor direct|swarm|legion` 是执行方式，默认 direct。一个 Run 只用一种。Lead 只协调，不重复启动。Subagent 只向父调用回报。团队由卡片里的唯一协调会话使用原生技能派发，必须在回收会话前 `sync --run ID --team <真实 sw_ 或 op_ ID>`；Swarm Message Board、Legion Operation Board 不是 Kanban。
+- Swarm 加 `--executor swarm --members author,scout`，成员使用本任务 cwd，最多首位成员按允许范围写入。成员逐一发 `@coordinator [done]` 验证结果，协调者最后结算。写入仍需独立评审。Legion 仅 `--kind test --executor legion --squad sq_实际值 --members 名称1,名称2`；显式本机任务，先查实际 Base、目录、成员，不能 auto 或远端回退；不得代用户确认，不得用手动 stop 冒充 won。缺实际成员、报告、轮次或 debrief 不得结单。
+- 不写全局记忆或项目外长期资料；不读取或打印凭据。禁止全局关闭浏览器、按端口清场或停止其他任务的服务。只处理本轮有身份记录的资源，证据另存，禁止清理历史工作树。对外发送、删除、发布、推送另按授权。不要将模拟结果宣称为原生实测。

@@ -1,0 +1,811 @@
+import argparse
+import contextlib
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import native
+from native import alma, command, current_time, get, git, matching_workspace, require, unique
+
+SCHEMA = 3
+CLOSED = {"accepted", "rejected", "superseded", "cancelled", "failed"}
+STOPPED = {"idle", "done", "sleeping", "archived", "shell_only"}
+
+
+def save(root, data):
+    folder = root / ".alma"
+    with tempfile.NamedTemporaryFile(mode="w", dir=folder, delete=False) as stream:
+        json.dump(data, stream, indent=2, ensure_ascii=False)
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(stream.name, folder / "project-runtime.json")
+
+
+@contextlib.contextmanager
+def locked(root):
+    descriptor = os.open(root / ".alma", os.O_RDONLY)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def valid_key(value):
+    require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}", value), "编号或仓库名无效 " + value)
+    return value
+
+
+def repo_path(root, data, alias):
+    record = data["repos"][alias]
+    repo = root / (root.name + "-" + valid_key(alias))
+    require(not repo.is_symlink() and repo.resolve() == repo and record.get("path", str(repo)) == str(repo),
+            "仓库路径变化或目录为链接")
+    return repo
+
+
+def read_index(root):
+    index = root / ".alma/project-runtime.json"
+    require(not index.is_symlink() and not index.parent.is_symlink(), "项目索引和目录不能是链接")
+    data = native.read_json(index)
+    require(data["schema"] in (2, SCHEMA) and Path(data["root"]) == root, "索引版本或项目根目录不匹配")
+    return data
+
+
+def board(data):
+    info = get("boards/" + data["boardId"])
+    meta = info["board"]
+    require(meta["id"] == data["boardId"] and meta.get("cwd") == data["root"], "看板目录不匹配")
+    require(meta["parallel"] == 0 and not meta.get("follow"), "请检查主看板自动派工设置")
+    return info
+
+
+def initialize(root, args):
+    require(root != Path.home() and root.parent != root, "请指定独立项目目录")
+    require(args.name.strip() and not args.name.startswith("-"), "项目名称无效")
+    repos = sorted({valid_key(key.strip()) for key in args.repos.split(",")})
+    index = root / ".alma/project-runtime.json"
+    require(not index.is_symlink(), "项目索引不能是链接")
+    if root.exists() and not index.exists():
+        require(all(child.name == ".alma" for child in root.iterdir()), "仅初始化全新项目，目标目录已有内容")
+    folder = root / ".alma"
+    require(not folder.is_symlink(), "项目元数据目录不能是链接")
+    folder.mkdir(parents=True, exist_ok=True)
+    with locked(root):
+        if index.exists():
+            data = read_index(root)
+            require(data["schema"] == SCHEMA, "旧项目只读，不升级或覆盖")
+            require(data["name"] == args.name and repos == sorted(data["repos"]), "名称或仓库集合与原项目不匹配")
+        else:
+            require(not any(folder.iterdir()), "此目录已有其他项目数据")
+            data = dict(schema=SCHEMA, name=args.name, root=str(root),
+                        repos={key: {"dir": root.name + "-" + key} for key in repos},
+                        runs=[], tasks={}, projectId=None, boardId=None, createdBy=os.getenv("ALMA_THREAD_ID"))
+            save(root, data)
+        project = unique([item for item in get("workspaces") if item.get("path") == str(root)], "项目")
+        if not project:
+            require(not data["projectId"], "原项目暂不可见，保留已登记 ID")
+            alma("project", "create", args.name, "--path", str(root))
+            project = unique([item for item in get("workspaces") if item.get("path") == str(root)], "项目")
+        require(project and project["name"] == args.name and data["projectId"] in (None, project["id"]),
+                "项目名称、目录或 ID 冲突")
+        data["projectId"] = project["id"]
+        save(root, data)
+        def find_board():
+            return unique([item for item in get("boards")["boards"] if item.get("cwd") == str(root)], "主看板")
+        found = find_board()
+        if not found:
+            require(not data["boardId"], "原看板暂不可见，保留已登记 ID")
+            alma("board", "new", args.name, "--cwd", str(root), "--parallel", "0", "--project")
+            found = find_board()
+        require(found and found["name"] == args.name and data["boardId"] in (None, found["id"]), "主看板冲突")
+        data["boardId"] = found["id"]
+        save(root, data)
+        board(data)
+        for key in repos:
+            repo = repo_path(root, data, key)
+            require(not repo.is_symlink(), "仓库目录不能是链接")
+            record = data["repos"][key]
+            if not (repo / ".git").is_dir():
+                require(not record.get("path") and (not repo.exists() or not any(repo.iterdir())), "仓库目录冲突或已丢失")
+                command("git", "init", "-b", "main", str(repo))
+            require(Path(git(repo, "rev-parse", "--show-toplevel")).resolve() == repo, "仓库根目录错误")
+            if not record.get("path"):
+                if not git(repo, "rev-list", "--all", "--max-count=1"):
+                    require(not git(repo, "status", "--porcelain"), "初始化目录内已有变更")
+                    git(repo, "commit", "--allow-empty", "-m", "Initialize " + key)
+                record.update(machine="local", integratedHead=git(repo, "rev-parse", "HEAD"), dir=repo.name, path=str(repo), workspaceId=None)
+                save(root, data)
+        return dict(schema=SCHEMA, project=data["projectId"], board=data["boardId"], root=str(root), repos=repos)
+
+
+def prepare_workspace(root, data, key, agent):
+    repo = repo_path(root, data, key)
+    record = data["repos"][key]
+    workspace = matching_workspace(repo)
+    if not workspace:
+        require(not record["workspaceId"], "原 Herdr Workspace 不在线，请先检查")
+        alma("herdr", "new", "--new-workspace", "--cwd", str(repo), "--title",
+             data["name"] + " · " + key, "--agent", agent)
+        workspace = matching_workspace(repo)
+    require(workspace and record["workspaceId"] in (None, workspace["workspace_id"]), "Workspace 身份变化")
+    record["workspaceId"] = workspace["workspace_id"]
+    record["workspaceFolder"] = workspace.get("folder")
+    record["workspaceLabel"] = workspace.get("label") or workspace.get("name")
+    save(root, data)
+    return record["workspaceId"]
+
+
+def get_card(card_id):
+    item = get("boards/cards/" + card_id)["card"]
+    require(item is not None, "未找到任务卡 " + card_id)
+    return item
+
+
+def check_tree(run):
+    repo = Path(run["repo"])
+    tree = Path(run["worktree"])
+    require(tree.resolve() == tree and repo.resolve() == repo and (repo / ".git").is_dir(), "工作树路径异常")
+    require(tree.is_dir() and Path(git(tree, "rev-parse", "--show-toplevel")).resolve() == tree, "工作树已失效")
+    require(git(tree, "rev-parse", "--path-format=absolute", "--git-common-dir") ==
+            git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"), "工作树与仓库不匹配")
+    require(git(tree, "branch", "--show-current") == run["branch"], "工作分支变化")
+    git(tree, "merge-base", "--is-ancestor", run["base"], "HEAD")
+    return git(tree, "rev-parse", "HEAD")
+
+
+def run_by_id(data, ident):
+    item = unique([run for run in data["runs"] if run["id"] == ident], ident)
+    require(item, "没有这个 Run: " + str(ident))
+    return item
+
+
+def current_run(data, run):
+    task = data["tasks"][run["task"]]
+    require(task["current"] == (run.get("reviewOf") or run["id"]), "原执行已被替代，请重新核对主卡")
+    return task
+
+
+def checked_card(data, run):
+    card = get_card(run["cardId"])
+    require(card["boardId"] == data["boardId"] and card["id"] == run["cardId"] and
+            card["title"] == run["title"] and card["cwd"] == run["worktree"] and
+            card["workspace"] == run["workspaceId"], "卡片归属、名称或启动目标变化")
+    return card
+
+
+def validate_index(data):
+    require(data["schema"] == SCHEMA, "V2 项目只读，请用 status；禁止自动迁移")
+    require(any(item["id"] == data["projectId"] and item.get("path") == data["root"]
+                for item in get("workspaces")), "Alma 项目关联丢失")
+    active = [run for run in data["runs"] if run["state"] not in CLOSED]
+    writers = [run["worktree"] for run in active if run["writer"]]
+    require(len(set(writers)) == len(writers), "工作树被重复认领")
+    require(len({run["id"] for run in data["runs"]}) == len(data["runs"]), "重复 Run ID")
+    for run in active:
+        task = current_run(data, run)
+        repo = repo_path(Path(data["root"]), data, task["repo"])
+        tree = Path(data["root"]) / ".worktrees" / task["repo"] / valid_key(run["treeId"])
+        require(run["repo"] == str(repo) and run["worktree"] == str(tree) and tree.resolve() == tree
+                and run["workspaceId"] == data["repos"][task["repo"]]["workspaceId"], "执行对象绑定异常")
+        if run.get("cardId") and not run.get("reviewOf"):
+            require(task["cardId"] == run["cardId"], "交付主卡不匹配")
+    return board(data)
+
+
+def verify_roots(data, integrating=None):
+    for alias, record in data["repos"].items():
+        repo = repo_path(Path(data["root"]), data, alias)
+        expected = {record["integratedHead"]}
+        if integrating and integrating["repo"] == str(repo):
+            expected.add(integrating["head"])
+        require(record["machine"] == "local" and git(repo, "branch", "--show-current") == "main" and
+                git(repo, "rev-parse", "HEAD") in expected and not git(repo, "status", "--porcelain", "-uall"),
+                alias + " 根检出有未提交修改或集成基线已变化，需重验")
+
+
+def check_scope(run, head):
+    tree = run["worktree"]
+    require(not git(tree, "status", "--porcelain", "-uall"), "执行工作树存在未提交文件")
+    if not run["writer"]:
+        require(head == run["base"], "只读执行产生了提交")
+        return
+    paths = git(tree, "diff", "--no-renames", "--name-only", "-z", run["integrationBase"], head).split("\0")
+    for path in filter(None, paths):
+        require(any(prefix == "." or path == prefix or path.startswith(prefix + "/") for prefix in run["scope"]),
+                "变更范围越界: " + path)
+
+
+def check_team_trees(data, run):
+    allowed = {item["worktree"] for item in data["runs"] if item["repo"] == run["repo"]}
+    trees = git(run["repo"], "worktree", "list", "--porcelain").splitlines()
+    actual = {line[9:] for line in trees if line.startswith("worktree ")}
+    require(actual <= allowed | {run["repo"]}, "团队出现未登记的工作树")
+    for tree in actual - {run["repo"], run["worktree"]}:
+        latest = next(item for item in reversed(data["runs"]) if item["worktree"] == tree)
+        if latest["state"] in CLOSED and latest.get("head"):
+            require(check_tree(latest) == latest["head"] and not git(tree, "status", "--porcelain", "-uall"),
+                    "团队执行期间其他已冻结工作树有变化: " + tree)
+
+
+def worker_message(data, run):
+    boundary = ("不得修改、删除、移动、重置或提交本任务允许范围外的本树文件、其他仓库、主检出、Git 元数据、"
+                "业务运行态或持久化数据。实测只在本任务工作树或系统临时副本中进行，仅监听 127.0.0.1；"
+                "结束后只停止本轮自行启动的进程、浏览器页面并清理自己的临时文件，禁止按端口清场、关闭他人浏览器或触碰主仓状态。"
+                "接口/页面验收由本 Run 使用 Alma 原生 browser/iab/preview 或既有工具实测，不得要求 PMO 代跑浏览器或探针。")
+    role = "只读核验，不得改文件或提交。" if not run["writer"] else (
+        "仅改指定树中的 " + ", ".join(run["scope"]) + "，本地提交到任务分支，禁止推送。")
+    team = ""
+    if run["executor"] == "swarm":
+        team = ("你是本次 Swarm 唯一协调者，先读原生 swarm 技能，用 alma swarm 在本树创建这些成员："
+                + ",".join(run["members"]) + "。仅首名成员可按本任务的写入许可写入，其余只读。"
+                "必须收齐各自 @coordinator [done] 回执并结算；不得提前归档。回报真实 Swarm ID。")
+    if run["executor"] == "legion":
+        team = ("你是这次只读 Legion 指挥者。先读 legion 技能，只使用本地小队 " + run["squad"] +
+                "，成员 " + ",".join(run["members"]) + "。复核本地 Base；只由 legion 派工。"
+                "保留人工确认，等待时回报 BLOCKED 和 Operation ID，不代签。收齐成员回执和 debrief 后回报。")
+    receipt = ("最终回复第一行严格为 PMO " + run["id"] + " PASS <git rev-parse HEAD 的完整值>，失败把 PASS 换成 FAIL。"
+               "不得加标题或标点。第二行起列实际命令、结果、变更范围和缺口。不要写管理索引。")
+    if run.get("gate", "git") != "git":
+        receipt += (" 另须单独一行以 EVIDENCE: 开头并用 | 分隔：gate=" + run["gate"] +
+                    " | result=PASS或FAIL | method=实际工具或命令 | target=http://127.0.0.1:<显式端口>/<路径> | "
+                    "checks=实际步骤与结果 | errors=0或具体错误")
+    return "\n".join(filter(None, ["硬边界（优先于本卡任务说明）：" + boundary, role, "任务说明：" + run["brief"], team,
+        "项目 " + data["name"] + " / " + run["task"] + " / " + run["id"],
+        "工作树 " + run["worktree"] + " 分支 " + run["branch"] + " 基线 " + run["base"],
+        "只在 127.0.0.1 实测，运行资料放专属临时目录。禁止关其他进程、全局清理、写全局记忆或操作项目卡。",
+        receipt ]))
+
+
+def reserve(root, data, args, info):
+    parent = run_by_id(data, args.run) if args.action != "start" else None
+    if parent:
+        require(not parent.get("reviewOf"), "请使用实现或测试 Run ID")
+        child = unique([item for item in data["runs"] if item.get("previous") == args.run
+                        and item["action"] == args.action and item["state"] != "cancelled"], args.run)
+        if child:
+            require(child["brief"] == args.brief and child["agent"] == (args.agent or parent["agent"]),
+                    "同轮请求内容冲突")
+            return child, False
+        task = current_run(data, parent)
+        name = parent["task"]
+        key = task["repo"]
+        kind = "review" if args.action == "review" else ("fix" if args.action == "rework" else parent["kind"])
+        agent = args.agent or parent["agent"]
+        schedule, executor, squad, members = "single", "direct", None, []
+        scope = parent["scope"] if kind != "review" else []
+        gate = parent["gate"]
+        if kind != "review" and parent["executor"] != "direct":
+            raise ValueError("团队任务请先由原团队完成；禁止自动转为直接派工")
+    else:
+        key, name = valid_key(args.repo), valid_key(args.task)
+        require(key in data["repos"] and re.fullmatch(r"[\w-]+\.[\w-]+", name), "请用登记的仓库及 功能.任务 编号")
+        kind, agent = args.kind, args.agent or "pi"
+        task = data["tasks"].get(name)
+        schedule, executor, squad = args.mode, args.executor, args.squad
+        members = [valid_key(member.strip()) for member in args.members.split(",")] if args.members else []
+        if executor == "direct":
+            require(not members and not squad, "直接执行不能绑定团队")
+        else:
+            require(len(members) >= 2 and len(set(members)) == len(members) and "coordinator" not in members,
+                    "团队需要 --members 指定至少两个不同成员")
+            require((executor == "legion") == bool(squad), "仅 Legion 需要 --squad")
+        scope = args.scope or []
+        require(all(prefix and not Path(prefix).is_absolute() and ".." not in Path(prefix).parts
+                    and str(Path(prefix)) == prefix for prefix in scope), "--scope 需要仓库相对文件名或目录")
+        require(kind == "test" or scope, "写入任务必须给出 --scope 文件或目录，可重复")
+        gate = args.gate or ({"api":"http", "web":"browser"}.get(key, "git") if kind == "implement" else "git")
+        if task:
+            original = run_by_id(data, task["first"])
+            require(task["repo"] == key and task["title"] == args.title and original["brief"] == args.brief and
+                    (kind, agent, schedule, executor, squad, members, scope, gate) ==
+                    tuple(original[field] for field in ("kind","agent","mode","executor","squad","members","scope","gate")),
+                    "已有同编号任务且请求冲突，请先查看 status")
+            return run_by_id(data, task["current"]), False
+    require(args.brief.strip(), "任务说明不可为空")
+    require(executor != "legion" or kind == "test", "Legion 暂只允许本机只读任务，产品写入请用 direct 或 Swarm")
+    if squad:
+        require(not native.local_squad(data, squad, members).get("activeOp"), "小队已有活动 Operation，禁止重派")
+    verify_roots(data)
+    repo = repo_path(root, data, key)
+    base = git(repo, "rev-parse", "HEAD")
+    integration_base = base
+    ident = "R%04d" % (len(data["runs"]) + 1)
+    reuse = False
+    if parent:
+        require(parent["state"] in ("running", "changes_requested", "failed", "cancelled", "blocked") and
+                not parent.get("pending"), "当前状态不能发起下一轮")
+        integration_base = parent["integrationBase"]
+        require(base == integration_base, "main 已推进，请重新确定候选，不能复用旧基线")
+        base = check_tree(parent)
+        check_scope(parent, base)
+        if args.action == "review":
+            require(parent["kind"] != "fix" or base != parent["base"], "返工必须有新提交")
+            require(parent["writer"] and parent["state"] == "running" and base != integration_base,
+                    "需要已提交的开发候选且不能重复评审")
+            freeze(data, parent, base, "PASS", args.team)
+        else:
+            require(not any(item.get("reviewOf") == parent["id"] and item["state"] not in CLOSED
+                            for item in data["runs"]), "仍有活动评审")
+            if args.action == "rework":
+                if parent["state"] == "blocked":
+                    require((args.resolution or "").strip(), "连续三次退回，需要 --resolution 写明新的解决方案")
+                    parent["resolution"] = args.resolution.strip()
+                    task["failures"] = 0
+                require(parent["state"] in ("changes_requested", "blocked") and parent["head"] == base,
+                        "仅可从已退回的冻结候选返工")
+            else:
+                require(parent["state"] in ("running", "cancelled", "failed"), "请先处理评审或阻塞")
+                if parent["state"] == "running":
+                    freeze(data, parent, base, None, args.team)
+            prior_card = checked_card(data, parent)
+            live, session = native.observe(parent, prior_card, native.workspaces())
+            reuse = (live in ("idle", "sleeping", "done") and parent["agent"] == agent and
+                     parent["executor"] == "direct" and parent["state"] not in CLOSED and
+                     session.get("agentSessionId") and session["agentSessionId"] == parent["session"]["agentSessionId"])
+            require(reuse or live in STOPPED or parent["state"] in CLOSED, "原执行状态不明，禁止重派")
+            if not reuse:
+                require(live in ("archived", "shell_only", "missing") and prior_card["column"] == "review",
+                        "需先确认原执行停止且主卡可复用")
+    tree_id = parent["treeId"] if reuse else ident
+    tree = root / ".worktrees" / key / tree_id
+    branch = parent["branch"] if reuse else "task/" + name + "/" + ident
+    require(tree.resolve() == tree and (reuse or not tree.exists()), "工作树路径被占用或为链接")
+    feature = name.split(".")[0]
+    if not parent:
+        require(not any(card["title"].startswith("[" + name + "]") for card in info["cards"]), "已有主卡")
+        task = dict(feature=feature, title=args.title, repo=key, first=ident, cardId=None, failures=0)
+    workspace = prepare_workspace(root, data, key, agent)
+    title = "[" + name + "] " + task["title"]
+    if kind == "review":
+        title = "[" + name + "][review " + ident + "] " + task["title"]
+    run = dict(id=ident, task=name, title=title, action=args.action, brief=args.brief, kind=kind,
+               agent=agent, state="reserved", stage="reserved", mode=schedule, executor=executor,
+               members=members, squad=squad, scope=scope, gate=gate, writer=kind not in ("test", "review"),
+               workspaceId=workspace, workspaceFolder=str(repo), repo=str(repo), treeId=tree_id,
+               worktree=str(tree), branch=branch, base=base, integrationBase=integration_base,
+               groupName=data["name"] + " · " + feature, threadId=os.environ["ALMA_THREAD_ID"],
+               started=current_time(), target=dict(workspaceId=workspace, workspaceFolder=str(repo), cwd=str(tree)),
+               executionContext=dict(kind="alma-thread", threadId=os.environ["ALMA_THREAD_ID"], workspaceId=workspace))
+    if parent:
+        run["previous"] = parent["id"]
+        if kind == "review":
+            run["reviewOf"] = parent["id"]
+            parent.update(state="waiting_review", reviewId=ident)
+        else:
+            run["cardId"] = parent["cardId"]
+            if reuse:
+                run.update(paneId=parent["paneId"], session=parent["session"].copy())
+            if args.action == "rework":
+                run["reworkOf"] = parent["id"]
+            else:
+                run["replacesRunId"] = parent["id"]
+            if parent["state"] not in CLOSED:
+                parent.update(state="superseded", supersededBy=ident, finished=current_time())
+    if kind != "review":
+        task["current"] = ident
+    data["tasks"][name] = task
+    data["runs"].append(run)
+    save(root, data)
+    return run, True
+
+
+def launch(root, data, run):
+    tree = Path(run["worktree"])
+    if run["stage"] == "reserved":
+        if not tree.exists():
+            git(run["repo"], "worktree", "add", "-b", run["branch"], str(tree), run["base"])
+        require(check_tree(run) == run["base"], "工作树在派工前漂移")
+        check_scope(run, run["base"])
+        run["stage"] = "tree_ready"
+        save(root, data)
+    if not run.get("cardId"):
+        if run["stage"] == "tree_ready":
+            run["stage"] = "adding_card"
+            save(root, data)
+            alma("board", "add", data["boardId"], run["title"], "--body", worker_message(data, run),
+                 "--workspace", run["workspaceId"], "--cwd", run["worktree"], "--agent", run["agent"])
+        card = unique([item for item in board(data)["cards"] if item["title"] == run["title"]], run["task"])
+        require(card and not card.get("chat") and card["column"] == "todo" and
+                card["cwd"] == run["worktree"] and card["workspace"] == run["workspaceId"],
+                "建卡请求未确认，保留预留记录，不重复创建")
+        run["cardId"] = card["id"]
+        if not run.get("reviewOf"):
+            data["tasks"][run["task"]]["cardId"] = card["id"]
+        run["stage"] = "bound"
+        save(root, data)
+    card_id = run["cardId"]
+    if run["stage"] in ("bound", "tree_ready"):
+        if run["stage"] == "tree_ready" and not run.get("paneId"):
+            alma("board", "edit", card_id, "--cwd", str(tree), "--workspace", run["workspaceId"],
+                 "--body", worker_message(data, run), "--agent", run["agent"])
+        card = checked_card(data, run)
+        require(card["column"] in ("todo", "review"), "主卡不允许派工")
+        run.update(state="starting", stage="dispatching", historyCursor=len(card.get("history", [])))
+        save(root, data)
+        if run.get("paneId"):
+            require(card.get("chat", {}).get("paneId") == run["paneId"], "续卡会话变化")
+            alma("board", "send", card_id, worker_message(data, run))
+        else:
+            alma("board", "run", card_id)
+    card = checked_card(data, run)
+    require(card.get("chat") and len(card.get("history", [])) > run["historyCursor"] and
+            card["column"] in ("doing", "review"), "派工回执未确认，禁止重复启动")
+    pane = card["chat"]["paneId"]
+    require(run.get("paneId") in (None, pane), "原会话未续接")
+    if run.get("reviewOf"):
+        require(pane != run_by_id(data, run["reviewOf"])["paneId"], "评审不能使用开发 Pane")
+    run["paneId"] = pane
+    run["executionContext"]["paneId"] = pane
+    save(root, data)
+    for attempt in range(8):
+        try:
+            live, session = native.observe(run, card, native.workspaces())
+            require(live not in ("missing", "offline", "shell_only"), "等待 Agent 启动")
+            if session.get("agentSessionId") or attempt == 7:
+                break
+        except ValueError:
+            if attempt == 7:
+                raise
+        time.sleep(1)
+    run.update(state="running", stage="attached", session=session)
+    save(root, data)
+    alma("herdr", "group", "set", run["groupName"], "--pane", pane)
+    return dict(run=run, live=live)
+
+
+def freeze(data, run, head, verdict, team_id):
+    require(run["stage"] == "attached" and check_tree(run) == head, "提交不匹配或任务未启动")
+    check_scope(run, head)
+    verify_roots(data)
+    card = checked_card(data, run)
+    spaces = native.workspaces()
+    live, session = native.observe(run, card, spaces)
+    proof = native.receipt(run, card, live, session, head)
+    require(not verdict or proof["verdict"] == verdict, "实际回执结论不符: " + proof["verdict"])
+    if verdict == "PASS" and run.get("gate", "git") != "git":
+        require(not proof.get("gateError"), "验收证据不合规: " + str(proof.get("gateError")))
+    if run.get("reviewOf"):
+        parent = run_by_id(data, run["reviewOf"])
+        require(parent["state"] == "waiting_review" and parent["reviewId"] == run["id"] and
+                run["repo"] == parent["repo"] and run["base"] == parent["head"] and
+                parent["worktree"] != run["worktree"] and parent["paneId"] != run["paneId"] and
+                parent["session"]["agentSessionId"] != session["agentSessionId"], "独立评审身份或候选不匹配")
+    if run.get("receipt"):
+        require(run["receipt"]["digest"] == proof["digest"] and run["head"] == head,
+                "冻结提交或回执已变更，不能复用原评审")
+    team = native.team_report(data, run, team_id, spaces, closing=True)
+    if team:
+        check_team_trees(data, run)
+        run["team"] = team
+    run.update(session=session, head=head, receipt=proof)
+
+
+def settle(root, data, run):
+    pending = run["pending"]
+    outcome = pending["outcome"]
+    task = current_run(data, run)
+    if pending["integrate"]:
+        repo = run["repo"]
+        require(check_tree(run) == run["head"], "冻结版本已变")
+        check_scope(run, run["head"])
+        verify_roots(data, run)
+        require(git(repo, "rev-parse", "HEAD") in (run["integrationBase"], run["head"]), "集成基线已经变化，需重验")
+        if git(repo, "rev-parse", "HEAD") != run["head"]:
+            git(repo, "merge", "--ff-only", run["head"])
+        require(git(repo, "rev-parse", "HEAD") == run["head"], "快进结果与冻结提交不同")
+        data["repos"][task["repo"]]["integratedHead"] = run["head"]
+        run["integrated"] = True
+        save(root, data)
+    if run.get("cardId"):
+        card = checked_card(data, run)
+        note = "[PMO " + run["id"] + " " + outcome + "] " + run.get("head", "") + "\n" + pending["note"]
+        if note not in card["body"]:
+            alma("board", "edit", run["cardId"], "--body", card["body"] + "\n\n" + note)
+        if card["column"] != "done":
+            alma("board", "move", run["cardId"], "done")
+        card = checked_card(data, run)
+        require(card["column"] == "done" and note in card["body"], "尚未确认原生卡片结算")
+    run.update(state=outcome, evidence=pending["note"], finished=current_time())
+    del run["pending"]
+    if run.get("reviewOf"):
+        parent = run_by_id(data, run["reviewOf"])
+        if outcome == "rejected":
+            task["failures"] += 1
+            parent["state"] = "blocked" if task["failures"] >= 3 else "changes_requested"
+            parent["feedback"] = run["evidence"]
+        elif outcome != "accepted":
+            parent.update(state="running", reviewId=None)
+    save(root, data)
+    return {outcome: run["id"], "card":run.get("cardId"), "head":run.get("head"), "task":run["task"]}
+
+
+def cancel_ready(root, data, run):
+    if not run.get("cardId"):
+        require(run["stage"] in ("reserved", "tree_ready"), "卡片创建尚未确认，请先对账")
+        return True
+    card = checked_card(data, run)
+    if not card.get("chat"):
+        return card["column"] == "todo" and run["stage"] == "bound"
+    spaces = native.workspaces()
+    live, session = native.observe(run, card, spaces)
+    if run["executor"] != "direct":
+        team = native.team_report(data, run, None, spaces)
+        if run["executor"] == "legion" and team["state"] not in ("won", "lost", "ended"):
+            return False
+        if run["executor"] == "swarm" and not team["done"]:
+            return False
+        for member in team["members"].values():
+            located = native.chat_for(spaces, member.get("pane"))
+            if located and located[1].get("status") not in STOPPED:
+                return False
+    if live == "working" and not run.get("interruptSent"):
+        require(session.get("agentSessionId") and session["agentSessionId"] == run["session"].get("agentSessionId")
+                and session["agent"] in ("pi", "codex"), "无法安全停止，保留原执行")
+        run["interruptSent"] = current_time()
+        save(root, data)
+        alma("herdr", "keys", "--pane", run["paneId"], "escape")
+        return False
+    return ((live in STOPPED and card["column"] != "doing") or
+            (live == "missing" and card["chat"].get("status") == "gone" and card["column"] == "review"))
+
+
+def close_run(root, data, args):
+    run = run_by_id(data, args.run)
+    outcome = {"finish":"accepted", "reject":"rejected", "cancel":"cancelled"}[args.action]
+    note = args.reason if args.action == "cancel" else args.evidence
+    require(note.strip(), "必须给出具体结论或取消原因")
+    head = getattr(args, "head", None)
+    integrate = getattr(args, "integrate", False)
+    if run["state"] in CLOSED:
+        require(run["state"] == outcome and (not head or run.get("head") == head) and
+                run.get("evidence") == note.strip() and bool(run.get("integrated")) == integrate, "与已结算结果冲突")
+        return {outcome: run["id"], "existing":True, "card":run.get("cardId")}
+    current_run(data, run)
+    pending = dict(outcome=outcome, note=note.strip(), integrate=integrate)
+    if run.get("pending"):
+        require(run["pending"] == pending and (not head or run.get("head") == head), "与未结算操作冲突")
+        return settle(root, data, run)
+    if args.action == "cancel":
+        require(not any(item.get("reviewOf") == run["id"] and item["state"] not in CLOSED for item in data["runs"]),
+                "先取消活动评审")
+        if args.team:
+            run["team"] = native.team_report(data, run, args.team, native.workspaces())
+        run.update(state="cancel_pending", cancelReason=note.strip())
+        save(root, data)
+        if not cancel_ready(root, data, run):
+            return {"cancelPending": run["id"], "reason":"执行者或团队未确认停止，保留写入权，稍后重试 cancel"}
+    else:
+        require(run["state"] in ("running", "waiting_review"), "当前执行不可结算")
+        require(args.action != "reject" or run.get("reviewOf"), "reject 仅用于关联评审")
+        require(not integrate or run["writer"], "只读任务不能集成")
+        if args.action == "reject":
+            freeze(data, run, head, None, args.team)
+            if run["receipt"]["verdict"] != "FAIL":
+                require(run.get("gate", "git") != "git" and run["receipt"].get("gateError"),
+                        "实际回执结论不符: " + run["receipt"]["verdict"] +
+                        "；仅真实 FAIL 或证据契约不合规的 PASS 可 reject")
+                run["rejectBasis"] = "invalid-evidence"
+        else:
+            freeze(data, run, head, "PASS", args.team)
+        if run["writer"]:
+            require(run.get("reviewId"), "必须先 review 并通过独立评审")
+            review = run_by_id(data, run["reviewId"])
+            require(review["state"] == "accepted" and review.get("reviewOf") == run["id"] and
+                    review["head"] == head and review["base"] == head and review["receipt"]["verdict"] == "PASS"
+                    and review["receipt"]["agentSessionId"] != run["receipt"]["agentSessionId"], "缺少本轮独立评审")
+            require(checked_card(data, review)["column"] == "done", "评审卡未结算")
+            require(head != run["integrationBase"] and (run["kind"] != "fix" or head != run["base"]), "缺本轮实现提交")
+            if run.get("gate", "git") != "git":
+                require(not review["receipt"].get("gateError"),
+                        "独立评审证据契约不合规: " + str(review["receipt"].get("gateError")))
+            if not integrate:
+                git(run["repo"], "merge-base", "--is-ancestor", head, "main")
+    run["pending"] = pending
+    save(root, data)
+    return settle(root, data, run)
+
+
+def repair_card(root, data, args):
+    run = run_by_id(data, args.run)
+    current_run(data, run)
+    require(run["stage"] == "attached" and run["state"] in ("running", "waiting_review")
+            and not run.get("pending"), "只能对账未结算的已挂接卡片")
+    card = checked_card(data, run)
+    live, session = native.observe(run, card, native.workspaces())
+    require(live in ("done", "idle", "sleeping") and session.get("agentSessionId")
+            and session["agentSessionId"] == run["session"].get("agentSessionId"), "未确认原执行已停止")
+    head = check_tree(run)
+    if args.reopen:
+        require(card["column"] in ("doing", "done", "review"), "非可恢复列")
+        check_scope(run, head)
+        native.receipt(run, dict(card, column="review"), live, session, head)
+        if card["column"] != "review":
+            alma("board", "move", run["cardId"], "review")
+            require(checked_card(data, run)["column"] == "review", "卡片回到 Review 未确认")
+        run["reopenedAt"] = current_time()
+    else:
+        require(card["column"] in ("review", "doing") and not run.get("receipt") and not run.get("remindedAt")
+                and run["state"] == "running" and run["executor"] == "direct", "只能在原执行上补证一次")
+        run["remindedAt"] = current_time()
+        save(root, data)
+        alma("board", "send", run["cardId"], "仅补交上一轮真实回执，不改代码、不重复提交或派发。"
+             "不能完成请明确 FAIL 并列缺口。\n" + worker_message(data, run).splitlines()[-1])
+    save(root, data)
+    return dict(run=run["id"], card=run["cardId"], reconciled="review" if args.reopen else "reminded")
+
+
+def inspect_project(root, data, info, args):
+    write = args.action == "sync"
+    active, history, errors = [], [], []
+    cards = {card["id"]:card for card in info["cards"]}
+    spaces = native.workspaces()
+    selected = [run for run in data["runs"] if (not args.task or args.task == run["task"]) and
+                (not args.run or args.run == run["id"])]
+    require(selected or not (args.task or args.run), "没有找到指定任务或 Run")
+    if data["schema"] == 2:
+        return dict(project=data["projectId"], board=data["boardId"], counts=info["board"]["counts"],
+                    readOnly=True, schema=2, runs=[{key:run.get(key) for key in
+                    ("id", "task", "state", "cardId", "paneId", "head")} for run in selected], errors=[])
+    registered = {run.get("cardId") for run in data["runs"]}
+    for ident in cards.keys() - registered:
+        errors.append([ident, "未登记卡片，需按范围对账"])
+    for run in selected:
+        try:
+            recycled = not run.get("reviewOf") and data["tasks"][run["task"]]["current"] != run["id"]
+            summary = dict(run=run["id"], task=run["task"], state=run["state"], card=run.get("cardId"),
+                           kind=run["kind"], executor=run["executor"], gate=run.get("gate"),
+                           head=run.get("head"), session=run.get("session"))
+            if run["state"] in CLOSED:
+                history.append(summary)
+                if recycled or not run.get("cardId"):
+                    summary["live"] = "frozen"
+                    continue
+                card = checked_card(data, run)
+                require(card["column"] == "done", "已结算任务卡被重新打开")
+                summary["live"], _ = native.observe(run, card, spaces)
+                if summary["live"] in ("missing", "offline"):
+                    errors.append([run["id"], "历史会话不可核实，保留冻结结果，禁止冒充恢复"])
+                continue
+            active.append(summary)
+            if run.get("pending") or run["stage"] != "attached":
+                summary["checkpoint"] = run.get("pending", {}).get("outcome", run["stage"])
+                errors.append([run["id"], "操作中断：核实现场后用原命令恢复，不可再次派工"])
+                continue
+            card = checked_card(data, run)
+            require(card["column"] != "done", "提前结单，缺少验收回执")
+            head = check_tree(run)
+            live, session = native.observe(run, card, spaces)
+            if write and session.get("agentSessionId"):
+                run["session"] = session
+            summary.update(column=card["column"], live=live, session=session, head=head,
+                           dirty=bool(git(run["worktree"], "status", "--porcelain")),
+                           reply=(card.get("lastReply") or "")[:750])
+            if run["executor"] != "direct" and (getattr(args, "team", None) or run.get("team")):
+                summary["team"] = native.team_report(data, run, getattr(args, "team", None), spaces)
+                if write:
+                    run["team"] = summary["team"]
+            if live in ("missing", "offline", "shell_only"):
+                errors.append([run["id"], "执行会话异常: " + live])
+            if card["column"] == "doing":
+                signal = [head, live, card.get("updatedAt"), summary["reply"], summary.get("team")]
+                digest = hashlib.sha256(json.dumps(signal, sort_keys=True).encode()).hexdigest()
+                changed = run.get("signal") and run["signal"] != digest
+                last = current_time() if changed else run.get("progressAt", card.get("updatedAt") or run["started"])
+                if write:
+                    run.update(signal=digest, progressAt=last)
+                elapsed = datetime.datetime.now(datetime.timezone.utc) - datetime.datetime.fromisoformat(last.replace("Z", "+00:00"))
+                if live in STOPPED or elapsed.total_seconds() >= 1800:
+                    summary["stalled"] = True
+                    errors.append([run["id"], "Doing 无进展或执行已停，先核实现场，不重派"])
+            elif card["column"] == "review" and run["state"] == "running":
+                try:
+                    proof = native.receipt(run, card, live, session, head)
+                    summary["verdict"] = proof["verdict"]
+                    if proof.get("gateError"):
+                        summary["gateError"] = proof["gateError"]
+                except ValueError as exc:
+                    errors.append([run["id"], str(exc)])
+        except (ValueError, OSError, KeyError, subprocess.SubprocessError) as exc:
+            errors.append([run["id"], str(exc)])
+    if write:
+        save(root, data)
+    return dict(schema=SCHEMA, project=data["projectId"], board=data["boardId"], counts=info["board"]["counts"],
+                tasks=len(data["tasks"]),
+                deliveries=sum(1 for task in data["tasks"].values()
+                               if run_by_id(data, task["current"])["state"] == "accepted"),
+                active=active, history=history, errors=errors)
+
+
+def parse():
+    parser = argparse.ArgumentParser(description="alma-pmo V3 · 一张交付主卡，多轮可追溯执行")
+    parser.add_argument("--path", required=True, type=Path)
+    commands = parser.add_subparsers(dest="action", required=True)
+    create = commands.add_parser("init")
+    create.add_argument("--name", required=True)
+    create.add_argument("--repos", required=True)
+    start = commands.add_parser("start")
+    start.add_argument("--task", required=True)
+    start.add_argument("--repo", required=True)
+    start.add_argument("--title", required=True)
+    start.add_argument("--brief", required=True)
+    start.add_argument("--agent")
+    start.add_argument("--kind", choices=["implement", "test", "docs"], default="implement")
+    start.add_argument("--mode", choices=["single", "parallel"], default="single")
+    start.add_argument("--executor", choices=["direct", "swarm", "legion"], default="direct")
+    start.add_argument("--squad")
+    start.add_argument("--members", default="")
+    start.add_argument("--scope", action="append", help="允许修改的相对文件或目录，可重复")
+    start.add_argument("--gate", choices=["git", "http", "browser"],
+                       help="所需验收证据类型，不代表 PMO 自行执行探针")
+    for verb in ("status", "sync"):
+        view = commands.add_parser(verb)
+        view.add_argument("--task")
+        view.add_argument("--run")
+        if verb == "sync":
+            view.add_argument("--team")
+            repair = view.add_mutually_exclusive_group()
+            repair.add_argument("--reopen", action="store_true", help="核实已停原会话真实回执后恢复 Review")
+            repair.add_argument("--remind", action="store_true", help="续原卡补证一次，不重新启动")
+    for verb in ("review", "continue", "rework", "finish", "reject", "cancel"):
+        action = commands.add_parser(verb)
+        action.add_argument("--run", required=True)
+        if verb in ("review", "continue", "rework"):
+            action.add_argument("--brief", required=True)
+            action.add_argument("--agent")
+        if verb == "rework":
+            action.add_argument("--resolution")
+        if verb in ("finish", "reject"):
+            action.add_argument("--head", required=True)
+            action.add_argument("--evidence", required=True)
+        if verb == "finish":
+            action.add_argument("--integrate", action="store_true")
+        if verb == "cancel":
+            action.add_argument("--reason", required=True)
+        action.add_argument("--team")
+    return parser.parse_args()
+
+
+def main():
+    args = parse()
+    if args.action != "status":
+        native.require_pmo()
+    root = args.path.expanduser().resolve()
+    if args.action == "init":
+        return initialize(root, args)
+    with locked(root):
+        data = read_index(root)
+        if data["schema"] == 2:
+            require(args.action == "status", "旧项目只读，不自动迁移")
+            return inspect_project(root, data, board(data), args)
+        info = validate_index(data)
+        if args.action in ("status", "sync"):
+            if args.action == "sync" and (args.reopen or args.remind):
+                require(args.run and not args.team and not args.task, "单独指定 --run 后核实恢复")
+                return repair_card(root, data, args)
+            require(not getattr(args, "team", None) or args.run, "绑定团队需指定 --run")
+            return inspect_project(root, data, info, args)
+        if args.action in ("start", "continue", "review", "rework"):
+            run, new = reserve(root, data, args, info)
+            if not new and (run["state"] in CLOSED or run["stage"] == "attached"):
+                return dict(existingRun=run["id"], state=run["state"], card=run.get("cardId"))
+            return launch(root, data, run)
+        return close_run(root, data, args)
+
+
+if __name__ == "__main__":
+    try:
+        report = main()
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        sys.exit(2 if report.get("errors") or report.get("cancelPending") else 0)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        sys.exit("项目操作未完成，请核对索引和实际对象，避免重复派工。 " + str(error))
