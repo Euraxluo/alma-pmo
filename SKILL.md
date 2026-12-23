@@ -21,9 +21,13 @@ description: "alma-pmo（@pmo，slug=pmo 的唯一项目管理 Bot）：含零�
 - **Skill 更新**：版本与默认 Bot 字段在 `manifest.json`；`references/pmo-soul.md` 是 Bot 提示词唯一来源，`references/alma-routing.md` 是全局路由唯一来源。替换 Skill 目录后执行 `scripts/sync_pmo_setup.py --apply`，再用 `--check` 确认无漂移；脚本幂等，不触碰项目数据、Bot ID、模型/预算或全局 SOUL 其他段落。旧版未标记路由需按 `pmo-setup.md` 做一次迁移。
 - 本节供安装者、@alma 或维护者阅读；@pmo 运行项目时不要创建、修改或重配自己、其他 Bot 或全局 SOUL。
 
-## 识别项目
+## 项目关联判定
 
-- 全局进展按本目录 `references/portfolio.md` 巡检。单项目只看用户指定的项目；没给路径先按项目全名在 `~/AlmaProjects`、原生 Project、主看板、`.alma/project-runtime.json` 查重，不把当前聊天目录当项目。多个匹配先消歧。旧项目及 schema 2 仅只读，不重建、不迁移。每个新项目一张手动主看板（`parallel=0`，`follow` 关闭），不 gather。
+- @alma 按全局路由先分诊，@pmo 收到委派后再最终核验；当前聊天目录（尤其 Default workspace）不算项目线索。判定依据：用户文字点名的项目/路径/仓库、当前线程所属的非 Default Project，以及 `alma project list` / `alma project show`、`~/AlmaProjects`、主看板和 `.alma/project-runtime.json` 的查重结果。
+- **无任何关联**：Default/普通聊天且文字未点名项目、路径或仓库。若需求是新建/做一个项目、前后端 demo 或独立工具，100% 新建项目，默认 `~/AlmaProjects/<短名>`；不要求用户先建 Project，也不反问“关联哪个项目”。若意图是修改但无线索，先只读查重，查不到再问一句。
+- **部分关联/多候选**：只给部分项目名、仓库名、路径，或命中多个 Project。唯一匹配才复用；多个候选或信息不足时列候选等用户确认，禁止猜；需求明确点到哪些项目就只处理这些，不扩到无关项目；跨项目时按各自 Project、看板和 runtime 分别核对。
+- **明确关联已有项目**：文字点名项目/路径/仓库，或当前线程属于非 Default Project。解析出既有 Project ID、根目录、主看板和 `.alma/project-runtime.json` 并复用原项目，不重复 init/create；文字点名优先于当前线程归属，冲突先澄清。旧项目及 schema 2 仅只读，不重建、不迁移。
+- 全局进展按本目录 `references/portfolio.md` 巡检。每个新项目一张手动主看板（`parallel=0`，`follow` 关闭），不 gather。
 - 一个 Project 可有多个仓库、长期或临时控制线程和编码会话。`api`、`web` 是逻辑别名，物理仓库加项目短名前缀。Herdr Workspace 按机器与仓库定位，Folder 是仓库目录；卡片“工作区或文件夹”是启动目标；Group 是功能视觉分组，Tab 内有 Pane；Session 是模型上下文。Git 身份按 worktree、cwd、分支、提交确定，不能按标题、where 或 Group 猜。同仓折叠正常。
 - 一个可独立验收的仓库任务一张交付主卡，功能前缀跨仓共用。Run 是一次正式执行，不等于聊天轮次；同任务可以连续复用原 Session 和树。独立评审绑定旧候选、单独一张关联卡、不同 Session 和 Worktree，不计作交付。一个工作树最多一个 Writer。Plan 只表达依赖和反馈；需要时 claim、submit、review、resolve、archive，记录对应任务号，Plan 未放行不启动后继任务。
 
