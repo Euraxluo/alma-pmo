@@ -73,7 +73,13 @@ class FakeBoard:
                 item[key] = rest[rest.index(flag) + 1]
 
 
-class IntakeCase(unittest.TestCase):
+class IntakeMixin:
+    """card/intake 测试基座（全部 mock）；test_bind 复用。"""
+
+    def mock(self, name, value):
+        p = mock.patch(name, value)
+        self.stack.enter_context(p)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name).resolve() / "proj"
@@ -100,9 +106,17 @@ class IntakeCase(unittest.TestCase):
         self.mock("time.sleep", lambda s: None)
         self.stack.enter_context(mock.patch.dict(os.environ, {"ALMA_THREAD_ID": "t1"}))
 
-    def mock(self, name, value):
-        p = mock.patch(name, value)
-        self.stack.enter_context(p)
+    def run_main(self, argv):
+        out = io.StringIO()
+        with (mock.patch.object(sys, "argv", ["project.py", "--path", str(self.root)] + argv),
+              mock.patch.object(project.native, "require_pmo", lambda: None),
+              contextlib.redirect_stdout(out)):
+            print(json.dumps(project.main(), ensure_ascii=False))
+        return json.loads(out.getvalue())
+
+    def read(self):
+        return json.loads((self.root / ".alma/project-runtime.json").read_text())
+
 
     def fake_get(self, endpoint):
         if endpoint == "boards/" + BOARD:
@@ -140,17 +154,9 @@ class IntakeCase(unittest.TestCase):
             return ""
         raise AssertionError("unexpected git " + " ".join(args))
 
-    def run_main(self, argv):
-        out = io.StringIO()
-        with (mock.patch.object(sys, "argv", ["project.py", "--path", str(self.root)] + argv),
-              mock.patch.object(project.native, "require_pmo", lambda: None),
-              contextlib.redirect_stdout(out)):
-            print(json.dumps(project.main(), ensure_ascii=False))
-        return json.loads(out.getvalue())
 
-    def read(self):
-        return json.loads((self.root / ".alma/project-runtime.json").read_text())
 
+class IntakeCase(IntakeMixin, unittest.TestCase):
     # (a) card 建卡并写索引
     def test_card_creates_card_and_index(self):
         report = self.run_main(["card", "--task", "F001.T01", "--repo", "skill", "--title", "先建卡 Card",

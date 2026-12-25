@@ -61,6 +61,7 @@ start --task F002.T01 --repo app --kind test --title "只读检查 · Read-only 
 ~~~
 
 - `card`（别名 `intake`）只建 To do 卡并登记任务，卡体写入「原始需求 / 验收 / 仓库 / 范围 / 验收证据」5 节，`## Run` 留空；之后用同一 `--task/--repo/--title` `start` 即复用该卡，派工后 Run 追加进 `## Run`。直接 `start` 的卡由同一函数生成完整 6 节。
+bind --task F009.T01 --pane hc:t13d [--run-id R0024]   # 已运行的 chat 接管已建卡：只登记，不重发、不 board run
 status [--task F001.T01 | --run R0001]
 sync --run R0001
 sync --run R0001 --reopen
@@ -88,6 +89,21 @@ cancel --run R0006 --reason "用户取消原因"
 - 看板名和卡片标题统一用「中文 + 英文」（例如「卡片回调中继加固 · Card Relay Hardening」），便于用户在中英文环境里都能认出。
 - **命名规则（脚本硬校验，不满足即拒绝）**：`init --name`、`card --title`、`start --title` 必须同时含中文字符和英文字母，纯中文、纯英文或只有数字都会被拒，报错形如 `--title 无效：名称须同时含中文和英文字母，形如「中文 · English」`。推荐写法「中文 · English」，例如 `--title "看板命名模板 · Card Naming"`；`[F001.T01]` 任务前缀由脚本自动加。`card` 建卡后用 `start` 复用时，`--title` 须与建卡时完全一致（已有校验，不变）。
 - PMO 会话是控制线程，不一定显示为看板卡；看板显示的是交付卡。用户找不到 PMO 会话时，用 `alma thread search` 按标题找，卡在项目看板上。
+
+### 运行中 chat 接管与 gather 边界
+
+- 主看板是**手动看板**（`parallel=0`、`follow` 关）：卡由 `card` 建、由 `start` 派工，Alma 不自动跑卡。**禁止 `alma board gather`**：它会把全机所有无卡 agent chat（含其他项目）在本看板建卡，并向每个 chat 发「填卡」消息，污染本看板、打断别的项目会话；`gather` 没有「只收本项目」的范围参数，不能靠参数收窄，只能不用。
+- 已运行的 herdr chat 要纳入 PMO 跟进（用户先手动开了 chat 做该任务，或 `start` 中断后 chat 已在跑），**不要 `alma board run <card> --pane P`**：它只接 free chat，且会把派工消息重发一遍；也不要 `alma board send`（同样会发消息）。用 `bind` 只登记、不发消息：
+
+~~~bash
+"$PM" --path "$ROOT" bind --task F009.T01 --pane hc:t13d [--run-id R0024] [--scope scripts] [--worktree /abs/tree]
+~~~
+
+  前置：任务已 `card` 登记（手工建的卡先 `card --card <卡ID>` 登记）、该卡无活动 Run、该 pane 没被别的 Run/卡占用、该 chat 的 Git 根在本项目 `.worktrees/<alias>/<树>` 下。脚本从 herdr 读 pane/cwd/agent/agentSessionId，branch 从该树读，base=integrationBase=该树 HEAD 与集成分支的 merge-base，登记 `kind=implement、writer=true、state=running、stage=attached、boundBy=bind`，并用 `board edit` 把卡的 cwd/workspace/agent 与 Run 行对齐到该 chat；不重发任务、不建树、不 `board run`。之后 `status/sync/review/finish` 对 bind 来的 Run 与 start 来的一视同仁；执行者停工后 `sync --run ID --reopen` 进 Review（Alma 无「把已运行 pane 挂到卡」的原生接口，bind 的卡在看板上停在 To do，`status` 按 doing 处理，以 `status` 输出为准）。
+- 误 gather 后的清理（只删本项目看板上的无关卡，不动其他项目）：
+  1. `alma board show <boardId> --json` 列出全部卡，对照 `status` 的 `tasks`/`errors`（「未登记卡片」即候选）和卡 `cwd`/`chat.paneId`，挑出不属于本项目任务的卡（cwd 不在本项目仓或 `.worktrees` 下、标题不带本项目任务前缀）。
+  2. 逐张 `alma board card <卡ID>` 核对后 `alma board rm <卡ID>`；已被 gather 发出填卡消息的 chat 不再追加消息，由其原会话自行忽略。
+  3. 不要 `alma board delete`、不要动其他项目的看板、不要归档/关闭被 gather 打断的 chat；清理完再 `status` 确认 `errors` 无「未登记卡片」。
 
 ## 验收证据契约
 

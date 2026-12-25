@@ -1,6 +1,6 @@
 """alma-pmo V3 · 项目运行时脚本（由 @pmo 在 Alma 工具调用内执行）。
 
-命令：init / card（别名 intake）/ start / status / sync / review / continue / rework / rebase / finish / reject / cancel /
+命令：init / card（别名 intake）/ start / bind / status / sync / review / continue / rework / rebase / finish / reject / cancel /
 recover（只读恢复入口）/ migrate-board（把旧看板仍存在的卡复制到主看板 todo 列，不改旧板）
 
 card（intake）——先建卡、不建 worktree、不依赖 Herdr Workspace：
@@ -29,6 +29,12 @@ integrationBase 是否等于根检出 HEAD；成功后 base/integrationBase 换�
 alma project assign 归入本项目（幂等；失败只记 assignError，status errors 提示，不阻塞写命令）。
 status/recover 顶层输出 resumeCommand（alma://thread/<控制线程>）、boardId、activeRuns。
 
+bind：把一个已在运行的 herdr chat 登记为某任务（intake 卡）的实现 Run，不重发任务、不建工作树、不调 board run。
+    project.py --path <项目根> bind --task F001.T01 --pane hc:t123 [--run-id R0007] [--scope <相对路径>]... [--worktree <该 chat 的 Git 根>]
+    · 前置：任务已 card 登记、该卡无活动 Run、该 pane 未被其他 Run/卡占用、chat 的 Git 根在本项目 .worktrees/<alias>/ 下的任务树内。
+    · 卡没有原生 chat 关联（Alma 无 attach 接口）：只 board edit 对齐卡的 cwd/workspace/agent 并追加 Run；后续 status/sync 按 pane 直接读 herdr。
+    · 回执 Run ID 以 bind 返回值为准；执行者停工后 sync --run ID --reopen 进 Review，再照常 review/finish。
+
 recover（`recover --project` 等价）：机器重启/会话丢失后只读找回现场。先 status 再 sync 原卡，不重复派工：
 不 save、不改索引、不建 worktree、不派工、不 acquire/release 租约。输出 project/board/root、controlThread（mine/expired）、
 counts、cards、活跃 runs 与 nextSteps（0 卡→先 card；pending 或 stage != attached→核实现场后用原命令重试；
@@ -50,6 +56,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 from pathlib import Path
 
 import native
@@ -669,7 +676,7 @@ def rebase_run(root, data, args):
     require(record.get("external"), "rebase 仅用于外部仓")
     # 原执行必须已停（比 cancel 严格：不走两阶段中断）
     card = checked_card(data, run)
-    live, session = native.observe(run, card, native.workspaces())
+    live, session = observe_run(run, card, native.workspaces())
     require(live in STOPPED, "原执行仍在运行，请先 cancel 或等它停止")
     new_head = git(repo, "rev-parse", "HEAD")
     require(git(repo, "branch", "--show-current") == record.get("branch"), "根检出已切分支，rebase 无法确定目标")
@@ -888,8 +895,8 @@ def reserve(root, data, args, info):
                 if parent["state"] == "running":
                     freeze(data, parent, base, None, args.team)
             prior_card = checked_card(data, parent)
-            live, session = native.observe(parent, prior_card, native.workspaces())
-            reuse = (live in ("idle", "sleeping", "done") and parent["agent"] == agent and
+            live, session = observe_run(parent, prior_card, native.workspaces())
+            reuse = (live in ("idle", "sleeping", "done") and not parent.get("boundBy") and parent["agent"] == agent and
                      parent["executor"] == "direct" and parent["state"] not in CLOSED and
                      session.get("agentSessionId") and session["agentSessionId"] == parent["session"]["agentSessionId"])
             require(reuse or live in STOPPED or parent["state"] in CLOSED, "原执行状态不明，禁止重派")
@@ -1010,7 +1017,7 @@ def launch(root, data, run):
     save(root, data)
     for attempt in range(8):
         try:
-            live, session = native.observe(run, card, native.workspaces())
+            live, session = observe_run(run, card, native.workspaces())
             require(live not in ("missing", "offline", "shell_only"), "等待 Agent 启动")
             if session.get("agentSessionId") or attempt == 7:
                 break
@@ -1025,13 +1032,122 @@ def launch(root, data, run):
     return dict(run=run, live=live)
 
 
+def observe_run(run, card, spaces):
+    """native.observe 的入口包装：start 来的 Run 直接委托；bind 来的 Run 卡上没有原生 chat 关联
+    （Alma 没有 attach 已运行 pane 的接口），改为按 pane 直接读 herdr，并核对 cwd/agent/Session 未切换。"""
+    if card.get("chat") or not run.get("boundBy"):
+        return native.observe(run, card, spaces)
+    pane = run["paneId"]
+    session = run["session"]
+    found = native.chat_for(spaces, pane)
+    require(found, "绑定的会话已不在 Herdr: " + pane)
+    space, chat = found
+    require(space["workspace_id"] == run["workspaceId"] and chat.get("agent") == run["agent"],
+            "绑定会话所在工作区或 Agent 已变化")
+    folder = Path(run["worktree"])
+    cwd = Path(chat.get("cwd") or "").expanduser().resolve()
+    require((folder == cwd or folder in cwd.parents) and
+            Path(git(cwd, "rev-parse", "--show-toplevel")).resolve() == folder, "Pane 实际 Git 目录不符")
+    session = dict(session, tabId=chat.get("tab_id") or session.get("tabId"), cwd=str(cwd))
+    require(session["tabId"], "实际 Tab 丢失")
+    turns = native.get("herdr/chat/turns?pane=" + urllib.parse.quote(pane, safe=":"))
+    live_id = turns.get("session_id")
+    require(not live_id or not session.get("agentSessionId") or live_id == session["agentSessionId"], "Herdr Session 身份冲突")
+    if live_id:
+        session["agentSessionId"] = live_id
+    return chat["status"], session
+
+
+def bind_run(root, data, args, info):
+    """把已在运行的 herdr chat 登记为任务的实现 Run（intake 卡或尚无 Run 的主卡）。
+    绝不重发任务、不新建 worktree、不调 board run：只登记 Run 并把卡的 cwd/workspace/agent 对齐到该 chat。"""
+    name = valid_key(args.task)
+    require(re.fullmatch(r"[\w-]+\.[\w-]+", name), "任务编号须为 功能.任务 形式，如 F001.T01")
+    task = data["tasks"].get(name)
+    require(task, "任务未登记：先用 card（已有卡用 card --card <卡ID>）登记该卡，再 bind")
+    key = task["repo"]
+    repo = repo_path(root, data, key)
+    record = data["repos"][key]
+    card = next((item for item in info["cards"] if item["id"] == task["cardId"]), None)
+    require(card, "任务主卡已不在看板，请先对账")
+    require(card["column"] in ("todo", "doing", "review"), "主卡已结算，不能 bind")
+    active = [item for item in data["runs"] if item["state"] not in CLOSED]
+    held = [item["id"] for item in active if item.get("cardId") == card["id"] or item["task"] == name]
+    require(not held, "该卡已有活动 Run（" + ", ".join(held) + "），不能 bind；续接请 sync/status")
+    pane = args.pane
+    require(re.fullmatch(r"hc:[A-Za-z0-9_-]+", pane or ""), "--pane 须为 herdr pane id，如 hc:t123")
+    busy = [item["id"] for item in active if item.get("paneId") == pane]
+    others = [item["id"] for item in info["cards"] if item["id"] != card["id"]
+              and (item.get("chat") or {}).get("paneId") == pane]
+    require(not busy and not others, "该 pane 已被占用（Run %s；卡 %s），不能 bind" % (
+        ", ".join(busy) or "-", ", ".join(others) or "-"))
+    require(not (card.get("chat") or {}).get("paneId") or card["chat"]["paneId"] == pane,
+            "主卡已关联其他会话 " + str((card.get("chat") or {}).get("paneId")) + "，不能 bind 到 " + pane)
+    ident = args.run_id or "R%04d" % (len(data["runs"]) + 1)
+    require(re.fullmatch(r"R\d{4}", ident), "--run-id 须形如 R0007")
+    require(not any(item["id"] == ident for item in data["runs"]), "Run ID 已存在: " + ident)
+    spaces = native.workspaces()
+    found = native.chat_for(spaces, pane)
+    require(found, "pane 不是 Herdr 中的 agent chat: " + pane)
+    space, chat = found
+    require(chat.get("agent") and chat.get("tab_id"), "该 pane 没有 Coding Agent 会话")
+    require(record.get("workspaceId") == space["workspace_id"], "该 chat 所在 Workspace 不是本仓库登记的 Workspace")
+    cwd = Path(chat.get("cwd") or "").expanduser().resolve()
+    tree = Path(git(cwd, "rev-parse", "--show-toplevel")).resolve()
+    owned = root / ".worktrees" / key
+    require(tree != owned and tree.is_relative_to(owned) and tree.resolve() == tree,
+            "该 chat 的工作目录不在本项目任务树目录内（须在 " + str(owned) + "/<树> 下）: " + str(cwd))
+    tree_id = tree.relative_to(owned).as_posix()
+    require(valid_key(tree_id) == tree_id, "任务树目录名无效: " + tree_id)
+    if args.worktree:
+        require(Path(args.worktree).expanduser().resolve() == tree, "--worktree 与该 chat 的实际 Git 根不一致: " + str(tree))
+    branch = git(tree, "branch", "--show-current")
+    require(branch, "任务树处于 detached HEAD，请在该 chat 内先检出分支")
+    head = git(tree, "rev-parse", "HEAD")
+    try:
+        base = git(tree, "merge-base", head, record["integratedHead"])
+    except ValueError:
+        base = head  # 无共同祖先（候选尚未基于集成分支）时直接取 HEAD
+    session = dict(machine="local", workspaceId=space["workspace_id"], tabId=chat["tab_id"], paneId=pane,
+                   agent=chat["agent"], cwd=str(cwd))
+    turns = native.get("herdr/chat/turns?pane=" + urllib.parse.quote(pane, safe=":"))
+    if turns.get("session_id"):
+        session["agentSessionId"] = turns["session_id"]
+    intake = task.get("intake") or {}
+    scope = args.scope or list(intake.get("scope") or [])
+    require(all(prefix and not Path(prefix).is_absolute() and ".." not in Path(prefix).parts
+                and str(Path(prefix)) == prefix for prefix in scope), "--scope 需要仓库相对文件名或目录")
+    run = dict(id=ident, task=name, title="[" + name + "] " + task["title"], action="bind",
+               brief=intake.get("dispatchBrief") or intake.get("brief") or "", kind="implement",
+               agent=chat["agent"], state="running", stage="attached", mode=intake.get("mode") or "single",
+               executor="direct", members=[], squad=None, scope=scope, gate=intake.get("gate") or "git", writer=True,
+               workspaceId=space["workspace_id"], workspaceFolder=str(repo), repo=str(repo), treeId=tree_id,
+               worktree=str(tree), branch=branch, base=base, integrationBase=base, groupName=data["name"] + " · " + name.split(".")[0],
+               threadId=os.environ["ALMA_THREAD_ID"], started=current_time(), historyCursor=0,
+               target=dict(workspaceId=space["workspace_id"], workspaceFolder=str(repo), cwd=str(tree)),
+               executionContext=dict(kind="alma-thread", threadId=os.environ["ALMA_THREAD_ID"],
+                                     workspaceId=space["workspace_id"], paneId=pane),
+               paneId=pane, session=session, cardId=card["id"], intakeCard=bool(task.get("intake")), boundBy="bind")
+    data["runs"].append(run)
+    task["first"] = task.get("first") or ident
+    task["current"] = ident
+    save(root, data)
+    alma("board", "edit", card["id"], "--cwd", str(tree), "--workspace", run["workspaceId"], "--agent", run["agent"],
+         "--body", append_run(card.get("body") or "", run))
+    fresh = get_card(card["id"])
+    require(fresh["cwd"] == str(tree) and fresh["workspace"] == run["workspaceId"] and
+            (fresh.get("chat") or {}).get("paneId", pane) == pane, "卡片对齐未确认，请先对账看板（Run 已登记，勿重复 bind）")
+    return dict(run=ident, task=name, card=card["id"], pane=pane, worktree=str(tree), branch=branch, head=head,
+                base=base, agent=chat["agent"], boundBy="bind", resent=False, column=fresh["column"])
+
+
 def freeze(data, run, head, verdict, team_id):
     require(run["stage"] == "attached" and check_tree(run) == head, "提交不匹配或任务未启动")
     check_scope(run, head)
     verify_roots(data)
     card = checked_card(data, run)
     spaces = native.workspaces()
-    live, session = native.observe(run, card, spaces)
+    live, session = observe_run(run, card, spaces)
     proof = native.receipt(run, card, live, session, head)
     require(not verdict or proof["verdict"] == verdict, "实际回执结论不符: " + proof["verdict"])
     if verdict == "PASS" and run.get("gate", "git") != "git":
@@ -1139,10 +1255,10 @@ def cancel_ready(root, data, run):
         require(run["stage"] in ("reserved", "tree_ready"), "卡片创建尚未确认，请先对账")
         return True
     card = checked_card(data, run)
-    if not card.get("chat"):
+    if not card.get("chat") and not run.get("boundBy"):
         return card["column"] == "todo" and run["stage"] == "bound"
     spaces = native.workspaces()
-    live, session = native.observe(run, card, spaces)
+    live, session = observe_run(run, card, spaces)
     if run["executor"] != "direct":
         team = native.team_report(data, run, None, spaces)
         if run["executor"] == "legion" and team["state"] not in ("won", "lost", "ended"):
@@ -1250,12 +1366,13 @@ def repair_card(root, data, args):
     require(run["stage"] == "attached" and run["state"] in ("running", "waiting_review")
             and not run.get("pending"), "只能对账未结算的已挂接卡片")
     card = checked_card(data, run)
-    live, session = native.observe(run, card, native.workspaces())
+    live, session = observe_run(run, card, native.workspaces())
     require(live in ("done", "idle", "sleeping") and session.get("agentSessionId")
             and session["agentSessionId"] == run["session"].get("agentSessionId"), "未确认原执行已停止")
     head = check_tree(run)
+    bound = bool(run.get("boundBy"))
     if args.reopen:
-        require(card["column"] in ("doing", "done", "review"), "非可恢复列")
+        require(card["column"] in (("todo",) if bound else ()) + ("doing", "done", "review"), "非可恢复列")
         check_scope(run, head)
         native.receipt(run, dict(card, column="review"), live, session, head)
         if card["column"] != "review":
@@ -1263,12 +1380,16 @@ def repair_card(root, data, args):
             require(checked_card(data, run)["column"] == "review", "卡片回到 Review 未确认")
         run["reopenedAt"] = current_time()
     else:
-        require(card["column"] in ("review", "doing") and not run.get("receipt") and not run.get("remindedAt")
-                and run["state"] == "running" and run["executor"] == "direct", "只能在原执行上补证一次")
+        require(card["column"] in (("todo",) if bound else ()) + ("review", "doing") and not run.get("receipt")
+                and not run.get("remindedAt") and run["state"] == "running" and run["executor"] == "direct", "只能在原执行上补证一次")
         run["remindedAt"] = current_time()
         save(root, data)
-        alma("board", "send", run["cardId"], "仅补交上一轮真实回执，不改代码、不重复提交或派发。"
-             "不能完成请明确 FAIL 并列缺口。\n" + worker_message(data, run).splitlines()[-1])
+        text = ("仅补交上一轮真实回执，不改代码、不重复提交或派发。不能完成请明确 FAIL 并列缺口。\n"
+                + worker_message(data, run).splitlines()[-1])
+        if bound:  # bind 来的卡没有原生 chat 关联：直接对该 pane 说，不经 board send
+            alma("herdr", "send", "--pane", run["paneId"], text)
+        else:
+            alma("board", "send", run["cardId"], text)
     save(root, data)
     return dict(run=run["id"], card=run["cardId"], reconciled="review" if args.reopen else "reminded")
 
@@ -1329,7 +1450,7 @@ def inspect_project(root, data, info, args):
                 if not Path(run["worktree"]).is_dir():
                     summary["live"] = "frozen"
                     continue
-                summary["live"], _ = native.observe(run, card, spaces)
+                summary["live"], _ = observe_run(run, card, spaces)
                 if summary["live"] in ("missing", "offline"):
                     errors.append([run["id"], "历史会话不可核实，保留冻结结果，禁止冒充恢复"])
                 continue
@@ -1348,10 +1469,11 @@ def inspect_project(root, data, info, args):
                 errors.append([run["id"], "候选基于旧锚点 " + run["integrationBase"][:9] + "，同仓其他任务已把集成分支推进到 "
                                + data["repos"][data["tasks"][run["task"]]["repo"]]["integratedHead"][:9]
                                + "：先 cancel 活动评审，再 rebase --run " + run["id"] + " 重锚并重新 review"])
-            live, session = native.observe(run, card, spaces)
+            live, session = observe_run(run, card, spaces)
             if write and session.get("agentSessionId"):
                 run["session"] = session
-            summary.update(column=card["column"], live=live, session=session, head=head,
+            column = "doing" if card["column"] == "todo" and run.get("boundBy") else card["column"]  # bind 卡无原生 chat，停在 todo
+            summary.update(column=column, live=live, session=session, head=head,
                            dirty=bool(git(run["worktree"], "status", "--porcelain")),
                            reply=(card.get("lastReply") or "")[:750])
             if run["executor"] != "direct" and (getattr(args, "team", None) or run.get("team")):
@@ -1360,7 +1482,7 @@ def inspect_project(root, data, info, args):
                     run["team"] = summary["team"]
             if live in ("missing", "offline", "shell_only"):
                 errors.append([run["id"], "执行会话异常: " + live])
-            if card["column"] == "doing":
+            if column == "doing":
                 signal = [head, live, card.get("updatedAt"), summary["reply"], summary.get("team")]
                 digest = hashlib.sha256(json.dumps(signal, sort_keys=True).encode()).hexdigest()
                 changed = run.get("signal") and run["signal"] != digest
@@ -1371,7 +1493,7 @@ def inspect_project(root, data, info, args):
                 if live in STOPPED or elapsed.total_seconds() >= 1800:
                     summary["stalled"] = True
                     errors.append([run["id"], "Doing 无进展或执行已停，先核实现场，不重派"])
-            elif card["column"] == "review" and run["state"] == "running":
+            elif column == "review" and run["state"] == "running":
                 try:
                     proof = native.receipt(run, card, live, session, head)
                     summary["verdict"] = proof["verdict"]
@@ -1536,6 +1658,12 @@ def parse():
     card.add_argument("--scope", action="append", help="允许修改的相对文件或目录，可重复；可留到 start 再给")
     card.add_argument("--gate", choices=["git", "http", "browser"], help="所需验收证据类型")
     card.add_argument("--card", help="登记已手工建好且在本看板 todo 列的原生卡 ID，不再新建")
+    bind = commands.add_parser("bind", help="把已在运行的 herdr chat 登记为任务的实现 Run（不重发任务、不建树、不 board run）")
+    bind.add_argument("--task", required=True, help="已 card 登记的任务编号，如 F001.T01")
+    bind.add_argument("--pane", required=True, help="该 chat 的 herdr pane id，如 hc:t123")
+    bind.add_argument("--run-id", help="指定 Run ID（形如 R0007）；缺省顺延")
+    bind.add_argument("--scope", action="append", help="允许修改的相对文件或目录，可重复；缺省用建卡时的范围")
+    bind.add_argument("--worktree", help="显式确认该 chat 的 Git 根目录，须与实际一致")
     for verb in ("status", "sync"):
         view = commands.add_parser(verb)
         view.add_argument("--task")
@@ -1605,6 +1733,8 @@ def main():
             return rebase_run(root, data, args)
         if args.action == "card":
             return card_project(root, data, args, info)
+        if args.action == "bind":
+            return bind_run(root, data, args, info)
         if args.action == "migrate-board":
             return migrate_board(root, data, args, info)
         if args.action in ("start", "continue", "review", "rework"):
