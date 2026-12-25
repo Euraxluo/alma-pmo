@@ -1,3 +1,21 @@
+"""alma-pmo V3 · 项目运行时脚本（由 @pmo 在 Alma 工具调用内执行）。
+
+命令：init / card（别名 intake）/ start / status / sync / review / continue / rework / rebase / finish / reject / cancel
+
+card（intake）——先建卡、不建 worktree、不依赖 Herdr Workspace：
+    project.py --path <项目根> card --task F001.T01 --repo <alias> --title "<标题>" --brief "<需求>"
+        [--scope <相对路径>]... [--gate git|http|browser] [--kind implement|test|docs] [--mode single|parallel]
+        [--accept "<验收标准>"] [--card <已有原生卡ID>]
+    · 在主看板 To do 列建「[task] title」卡并登记到索引；data["runs"] 不变，不建工作树、不启动执行。
+    · 验收从 --brief 的「验收」段提取，或用 --accept 给出。
+    · --card：把已经手工建好（如 `alma board add`）且仍在本看板 todo 列的原生卡登记为交付卡，不再新建。
+    · 之后 `start` 同一 --task/--repo/--title 即复用该卡：补 --cwd/--workspace/卡体后派工，不建第二张卡；
+      brief 以 start 为准并追加到卡体「## 派工说明」。
+
+start：登记任务、预留工作树与主卡并派工；同一 task 重复 start 幂等返回已有 Run。
+其余命令均以 --run 指定 Run；status 只读，finish/reject/cancel 结算，rebase 为外部仓重锚恢复路径。
+"""
+
 import argparse
 import contextlib
 import datetime
@@ -159,6 +177,78 @@ def initialize(root, args):
         return dict(schema=SCHEMA, project=data["projectId"], board=data["boardId"], root=str(root),
                     repos={key: {"external": bool(data["repos"][key].get("external")),
                                  "path": data["repos"][key]["path"]} for key in sorted(data["repos"])})
+
+
+ACCEPT_HEAD = re.compile(r"(?mi)^\s{0,3}(?:#+\s*|[-*]\s+|\d+[.)]\s+)?(?:\*\*)?验收(?:标准|条件|方式)?(?:\*\*)?\s*[:：]?\s*$")
+
+
+def extract_acceptance(brief):
+    """从 brief 里提取「验收」段：标题行之后到下一个标题行（# 开头或『XX：』独立行）之前。"""
+    lines = brief.splitlines()
+    for index, line in enumerate(lines):
+        if not ACCEPT_HEAD.match(line):
+            continue
+        body = []
+        for follow in lines[index + 1:]:
+            if re.match(r"^\s{0,3}(#+\s|[-*]\s+|\d+[.)]\s+)?(?:\*\*)?[\u4e00-\u9fffA-Za-z]{1,12}(?:\*\*)?\s*[:：]\s*$", follow):
+                break
+            body.append(follow)
+        text = "\n".join(body).strip()
+        if text:
+            return text
+    return ""
+
+
+def card_body(task, title, brief, accept, repo, scope, gate):
+    """交付主卡的统一卡体；intake 建卡与后续补充共用。"""
+    return "\n".join([
+        "## 原始需求", brief.strip(), "",
+        "## 验收", (accept or "待补充验收标准（start 派工前请补全）").strip(), "",
+        "## 仓库", repo, "",
+        "## 范围", "\n".join(scope) if scope else "待派工时确定（start --scope）", "",
+        "## 验收证据类型", gate or "git", "",
+    ])
+
+
+def card_project(root, data, args, info):
+    """card/intake：只在主看板建 To do 卡并登记任务，不建 worktree、不依赖 workspace、不动 data["runs"]。"""
+    name, key = valid_key(args.task), valid_key(args.repo)
+    require(re.fullmatch(r"[\w-]+\.[\w-]+", name), "任务编号须为 功能.任务 形式，如 F001.T01")
+    require(key in data["repos"], "仓库未登记: " + key)
+    require(args.brief.strip(), "任务说明不可为空")
+    require(name not in data["tasks"], "同编号任务已登记（card 或已派工），请用 start 派工或 status 查看")
+    repo = repo_path(root, data, key)
+    prefix = "[" + name + "]"
+    existing = [card for card in info["cards"] if card["title"].startswith(prefix)]
+    gate = args.gate or ({"api":"http", "web":"browser"}.get(key, "git") if (args.kind or "implement") == "implement" else "git")
+    accept = (args.accept or "").strip() or extract_acceptance(args.brief)
+    scope = args.scope or []
+    title = prefix + " " + args.title
+    reused = bool(args.card)
+    if args.card:
+        card = get_card(args.card)
+        require(card["boardId"] == data["boardId"], "指定卡片不在本看板")
+        require(card["column"] == "todo", "指定卡片不在 todo 列，不能登记为待派工交付卡")
+        require(all(item["id"] == card["id"] for item in existing), "看板已有同编号主卡，不能再用 --card 登记另一张")
+    else:
+        require(not existing, "看板已有同编号主卡: " + ", ".join(item["id"] for item in existing))
+        body = card_body(name, title, args.brief, accept, str(repo), scope, gate)
+        alma("board", "add", data["boardId"], title, "--body", body, "--cwd", str(repo))
+        card = unique([item for item in board(data)["cards"] if item["title"] == title], name)
+        require(card and not card.get("chat") and card["column"] == "todo" and card["cwd"] == str(repo),
+                "建卡请求未确认，请先对账看板，避免重复建卡")
+    task = dict(feature=name.split(".")[0], title=args.title, repo=key, first=None, cardId=card["id"],
+                intake=dict(brief=args.brief, scope=scope, gate=gate, kind=args.kind or "implement",
+                            mode=args.mode or "single", accept=accept, at=current_time()), failures=0)
+    data["tasks"][name] = task
+    save(root, data)
+    return dict(task=name, card=card["id"], title=card["title"], column=card["column"], registered=reused,
+                runs=len(data["runs"]), repo=str(repo))
+
+
+def dispatch_body(data, run):
+    """复用 intake 卡派工时的卡体：以 start 的 brief 为准，追加「## 派工说明」。"""
+    return worker_message(data, run) + "\n\n## 派工说明\n" + run["brief"].strip()
 
 
 def prepare_workspace(root, data, key, agent):
@@ -460,6 +550,7 @@ def reserve(root, data, args, info):
         require(key in data["repos"] and re.fullmatch(r"[\w-]+\.[\w-]+", name), "请用登记的仓库及 功能.任务 编号")
         kind, agent = args.kind, args.agent or "pi"
         task = data["tasks"].get(name)
+        intake = task if task and task.get("first") is None else None
         schedule, executor, squad = args.mode, args.executor, args.squad
         members = [valid_key(member.strip()) for member in args.members.split(",")] if args.members else []
         if executor == "direct":
@@ -473,7 +564,9 @@ def reserve(root, data, args, info):
                     and str(Path(prefix)) == prefix for prefix in scope), "--scope 需要仓库相对文件名或目录")
         require(kind == "test" or scope, "写入任务必须给出 --scope 文件或目录，可重复")
         gate = args.gate or ({"api":"http", "web":"browser"}.get(key, "git") if kind == "implement" else "git")
-        if task:
+        if intake:
+            require(task["repo"] == key and task["title"] == args.title, "已有同编号 intake 任务，--repo/--title 须与建卡时一致")
+        elif task:
             original = run_by_id(data, task["first"])
             require(task["repo"] == key and task["title"] == args.title and original["brief"] == args.brief and
                     (kind, agent, schedule, executor, squad, members, scope, gate) ==
@@ -540,8 +633,12 @@ def reserve(root, data, args, info):
     require(tree.resolve() == tree and (reuse or not tree.exists()), "工作树路径被占用或为链接")
     feature = name.split(".")[0]
     if not parent:
-        require(not any(card["title"].startswith("[" + name + "]") for card in info["cards"]), "已有主卡")
-        task = dict(feature=feature, title=args.title, repo=key, first=ident, cardId=None, failures=0)
+        if intake:
+            require(task["cardId"] and any(card["id"] == task["cardId"] for card in info["cards"]),
+                    "intake 登记的主卡已不在看板，请先对账")
+        else:
+            require(not any(card["title"].startswith("[" + name + "]") for card in info["cards"]), "已有主卡")
+        task = intake or dict(feature=feature, title=args.title, repo=key, first=ident, cardId=None, failures=0)
     workspace = prepare_workspace(root, data, key, agent)
     title = "[" + name + "] " + task["title"]
     if kind == "review":
@@ -571,8 +668,13 @@ def reserve(root, data, args, info):
                 run["replacesRunId"] = parent["id"]
             if parent["state"] not in CLOSED:
                 parent.update(state="superseded", supersededBy=ident, finished=current_time())
+    if intake:
+        run["cardId"] = task["cardId"]
+        run["intakeCard"] = True
+        task["intake"].update(dispatchBrief=args.brief, dispatchedAt=current_time())
     if kind != "review":
         task["current"] = ident
+        task["first"] = task["first"] or ident
     data["tasks"][name] = task
     data["runs"].append(run)
     save(root, data)
@@ -606,8 +708,9 @@ def launch(root, data, run):
     card_id = run["cardId"]
     if run["stage"] in ("bound", "tree_ready"):
         if run["stage"] == "tree_ready" and not run.get("paneId"):
+            body = dispatch_body(data, run) if run.get("intakeCard") else worker_message(data, run)
             alma("board", "edit", card_id, "--cwd", str(tree), "--workspace", run["workspaceId"],
-                 "--body", worker_message(data, run), "--agent", run["agent"])
+                 "--body", body, "--agent", run["agent"])
         card = checked_card(data, run)
         require(card["column"] in ("todo", "review"), "主卡不允许派工")
         run.update(state="starting", stage="dispatching", historyCursor=len(card.get("history", [])))
@@ -853,7 +956,7 @@ def inspect_project(root, data, info, args):
         return dict(project=data["projectId"], board=data["boardId"], counts=info["board"]["counts"],
                     readOnly=True, schema=2, runs=[{key:run.get(key) for key in
                     ("id", "task", "state", "cardId", "paneId", "head")} for run in selected], errors=[])
-    registered = {run.get("cardId") for run in data["runs"]}
+    registered = {run.get("cardId") for run in data["runs"]} | {task.get("cardId") for task in data["tasks"].values()}
     for ident in cards.keys() - registered:
         errors.append([ident, "未登记卡片，需按范围对账"])
     # 外部仓 drift 提示：用户在根检出上自己 commit 后 HEAD≠锚点，所有 start/finish 会被 verify_roots 拒绝
@@ -939,7 +1042,7 @@ def inspect_project(root, data, info, args):
                        for alias, record in data["repos"].items()},
                 tasks=len(data["tasks"]),
                 deliveries=sum(1 for task in data["tasks"].values()
-                               if run_by_id(data, task["current"])["state"] == "accepted"),
+                               if task.get("current") and run_by_id(data, task["current"])["state"] == "accepted"),
                 active=active, history=history, errors=errors)
 
 
@@ -965,6 +1068,18 @@ def parse():
     start.add_argument("--scope", action="append", help="允许修改的相对文件或目录，可重复")
     start.add_argument("--gate", choices=["git", "http", "browser"],
                        help="所需验收证据类型，不代表 PMO 自行执行探针")
+    card = commands.add_parser("card", aliases=["intake"],
+                               help="先在主看板建 To do 卡并登记任务，不建 worktree、不依赖 workspace")
+    card.add_argument("--task", required=True, help="功能.任务 编号，如 F001.T01")
+    card.add_argument("--repo", required=True)
+    card.add_argument("--title", required=True)
+    card.add_argument("--brief", required=True, help="原始需求；可含「验收」段，自动提取为验收标准")
+    card.add_argument("--accept", help="验收标准；缺省时从 --brief 的「验收」段提取")
+    card.add_argument("--kind", choices=["implement", "test", "docs"], default="implement")
+    card.add_argument("--mode", choices=["single", "parallel"], default="single")
+    card.add_argument("--scope", action="append", help="允许修改的相对文件或目录，可重复；可留到 start 再给")
+    card.add_argument("--gate", choices=["git", "http", "browser"], help="所需验收证据类型")
+    card.add_argument("--card", help="登记已手工建好且在本看板 todo 列的原生卡 ID，不再新建")
     for verb in ("status", "sync"):
         view = commands.add_parser(verb)
         view.add_argument("--task")
@@ -997,6 +1112,8 @@ def parse():
 
 def main():
     args = parse()
+    if args.action == "intake":
+        args.action = "card"
     if args.action != "status":
         native.require_pmo()
     root = args.path.expanduser().resolve()
@@ -1016,6 +1133,8 @@ def main():
             return inspect_project(root, data, info, args)
         if args.action == "rebase":
             return rebase_run(root, data, args)
+        if args.action == "card":
+            return card_project(root, data, args, info)
         if args.action in ("start", "continue", "review", "rework"):
             run, new = reserve(root, data, args, info)
             if not new and (run["state"] in CLOSED or run["stage"] == "attached"):
