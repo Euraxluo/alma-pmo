@@ -58,7 +58,9 @@ class ReserveParentCase(base.IntakeCase):
 
         self.mock("project.alma", alma)
         self.mock("native.alma", alma)
-        self.mock("native.receipt", lambda run, card, live, session, head: dict(verdict="PASS", digest="d", gateError=None))
+        # 评审 Run 的回执为 FAIL（reject 门禁要求），实现 Run 的回执为 PASS
+        self.mock("native.receipt", lambda run, card, live, session, head:
+                  dict(verdict="FAIL" if run.get("reviewOf") else "PASS", digest="d", gateError=None))
         return parent
 
     def check_parent(self, action, expect_review):
@@ -88,6 +90,26 @@ class ReserveParentCase(base.IntakeCase):
 
     def test_continue_on_parent_run(self):
         self.check_parent("continue", False)
+
+    def test_rework_on_parent_run(self):
+        # start → review → reject(评审 FAIL) → rework，全程命中 reserve() parent 分支
+        self.started()
+        review = self.run_main(["review", "--run", "R0001", "--brief", "评审"])["run"]
+        self.assertEqual((review["id"], review["reviewOf"]), ("R0002", "R0001"))
+        result = self.run_main(["reject", "--run", "R0002", "--head", CANDIDATE, "--evidence", "验收 FAIL"])
+        self.assertEqual(result["rejected"], "R0002")
+        data = self.read()
+        self.assertEqual(next(r for r in data["runs"] if r["id"] == "R0001")["state"], "changes_requested")
+        rework = self.run_main(["rework", "--run", "R0001", "--brief", "返工修复"])["run"]
+        data = self.read()
+        self.assertEqual(rework["id"], "R0003")
+        self.assertEqual((rework["previous"], rework["reworkOf"]), ("R0001", "R0001"))
+        self.assertNotIn("intakeCard", rework)
+        task = data["tasks"]["F001.T01"]
+        self.assertEqual(task["current"], "R0003")
+        self.assertEqual(task["cardId"], rework["cardId"])
+        self.assertNotIn("dispatchBrief", task.get("intake", {}))
+        self.assertEqual(task["failures"], 1)  # 仅 blocked（连续三次退回）时 rework 才重置计数
 
 
 if __name__ == "__main__":
