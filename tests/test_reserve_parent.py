@@ -6,12 +6,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import project  # noqa: E402
 import test_intake as base  # noqa: E402
 
 CANDIDATE = "c" * 40
 
 
-class ReserveParentCase(base.IntakeCase):
+class ParentHarness(base.IntakeCase):
+    """start 出一个 running 的实现 Run（含续卡/评审 Pane、回执 mock）；供 parent 分支与 rebase 测试共用，本身无用例。"""
     def setUp(self):
         super().setUp()
         self.heads = {}
@@ -63,6 +65,15 @@ class ReserveParentCase(base.IntakeCase):
                   dict(verdict="FAIL" if run.get("reviewOf") else "PASS", digest="d", gateError=None))
         return parent
 
+    def advance(self, anchor):
+        """同仓其他任务 finish --integrate：根检出 HEAD 与 integratedHead 一起推进到 anchor。"""
+        self.heads.update({str(self.repo): anchor, str(self.repo.resolve()): anchor})
+        data = self.read()
+        data["repos"]["skill"]["integratedHead"] = anchor
+        project.save(self.root, data)
+
+
+class ReserveParentCase(ParentHarness):
     def check_parent(self, action, expect_review):
         parent = self.started()
         report = self.run_main([action, "--run", "R0001", "--brief", "下一轮"])

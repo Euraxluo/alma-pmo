@@ -14,7 +14,9 @@ card（intake）——先建卡、不建 worktree、不依赖 Herdr Workspace：
       brief 以 start 为准并追加到卡体「## 派工说明」。
 
 start：登记任务、预留工作树与主卡并派工；同一 task 重复 start 幂等返回已有 Run。
-其余命令均以 --run 指定 Run；status 只读，finish/reject/cancel 结算，rebase 为外部仓重锚恢复路径。
+其余命令均以 --run 指定 Run；status 只读，finish/reject/cancel 结算，rebase 为外部仓重锚恢复路径
+（锚点过期两种来源：用户在根检出自行 commit；同仓其他任务 finish --integrate 推进集成分支。判定依据是 Run 自己的
+integrationBase 是否等于根检出 HEAD；成功后 base/integrationBase 换为新锚点、旧回执作废、必须重新 review）。
 写锁：所有写命令（含 sync）在 validate_index 之后调用 ensure_writer；索引顶 controlThread 记录持有线程与租约，
 另一 PMO 线程在租约有效期内写入会被拒绝；status 只读输出 controlThread。
 
@@ -508,14 +510,23 @@ def check_scope_dirty(data, alias, scope, exclude_tree=None):
     return [(t, h) for t, h in result if h]
 
 
+def stale_base(run, data):
+    """实现 Run 的锚点落后于集成分支（其他任务集成推进）；review/continue/finish 都会被拒，需 rebase。"""
+    return (bool(run["writer"]) and not run.get("reviewOf") and run.get("integrationBase")
+            and run["integrationBase"] != data["repos"][data["tasks"][run["task"]]["repo"]]["integratedHead"])
+
+
 def rebase_run(root, data, args):
-    """把任务树重锚到根检出当前 HEAD（用户在外部仓上自行 commit 后的恢复路径）。单阶段、前置严格、冲突即 abort。"""
+    """把任务树重锚到根检出当前 HEAD。覆盖两种锚点过期：用户在外部仓上自行 commit；同仓其他任务
+    finish --integrate 推进了集成分支（此时 integratedHead 已同步，只看它会误判「未漂移」，故按任务自己的
+    integrationBase 判定）。单阶段、前置严格、冲突即 abort；成功后作废旧回执并强制重新 review。"""
     run = run_by_id(data, args.run)
     task = current_run(data, run)
-    require(run["writer"] and not run.get("reviewOf"), "只能 rebase 实现 Run")
-    require(run["stage"] == "attached" and run["state"] == "running" and not run.get("pending"), "Run 当前状态不能 rebase")
+    require(run["writer"] and not run.get("reviewOf") and run["kind"] != "review", "只能 rebase 实现 Run，评审 Run 不是重锚对象")
     require(not any(item.get("reviewOf") == run["id"] and item["state"] not in CLOSED for item in data["runs"]),
             "先 cancel 活动评审再 rebase")
+    require(run["stage"] == "attached" and run["state"] in ("running", "waiting_review", "changes_requested")
+            and not run.get("pending"), "Run 当前状态不能 rebase")
     repo = repo_path(root, data, task["repo"])
     record = data["repos"][task["repo"]]
     require(record.get("external"), "rebase 仅用于外部仓")
@@ -525,8 +536,9 @@ def rebase_run(root, data, args):
     require(live in STOPPED, "原执行仍在运行，请先 cancel 或等它停止")
     new_head = git(repo, "rev-parse", "HEAD")
     require(git(repo, "branch", "--show-current") == record.get("branch"), "根检出已切分支，rebase 无法确定目标")
-    old_anchor, old_base = record["integratedHead"], run["base"]
+    old_anchor, old_base = run["integrationBase"], run["base"]
     require(new_head != old_anchor, "锚点未漂移，无需 rebase")
+    git(repo, "merge-base", "--is-ancestor", old_anchor, new_head)  # 集成分支只能前进
     # 快照：abort 后四项全等校验
     tree = Path(run["worktree"])
     before = (git(tree, "rev-parse", "HEAD"), git(tree, "branch", "--show-current"),
@@ -560,7 +572,10 @@ def rebase_run(root, data, args):
                                               fromBase=old_base, taskHead=new_head_after, at=current_time()))
     for key in ("receipt", "head", "reopenedAt", "remindedAt", "interruptSent"):
         run.pop(key, None)
-    run.update(base=new_head, integrationBase=new_head, state="running", stage="attached")
+    run.update(base=new_head, integrationBase=new_head, stage="attached")
+    if run["state"] == "changes_requested":
+        # 被退回的候选换基后仍可 rework（rework 门禁要求 parent.head == 当前提交）；无需重 review，返工后照常评审
+        run["head"] = new_head_after
     record["integratedHead"] = new_head
     save(root, data)
     return dict(run=run["id"], rebased=True, anchor=new_head, taskHead=new_head_after, requiresReview=True, card=run.get("cardId"))
@@ -702,7 +717,8 @@ def reserve(root, data, args, info):
         require(parent["state"] in ("running", "changes_requested", "failed", "cancelled", "blocked") and
                 not parent.get("pending"), "当前状态不能发起下一轮")
         integration_base = parent["integrationBase"]
-        require(base == integration_base, "集成分支已推进，请重新确定候选，不能复用旧基线")
+        require(base == integration_base, "集成分支已推进（候选基于旧锚点 " + integration_base[:9] + "，集成分支现为 "
+                + base[:9] + "），请先 rebase --run " + parent["id"] + " 重锚后重新 review，不能复用旧基线")
         base = check_tree(parent)
         check_scope(parent, base)
         if args.action == "review":
@@ -888,7 +904,8 @@ def settle(root, data, run):
         require(check_tree(run) == run["head"], "冻结版本已变")
         check_scope(run, run["head"])
         verify_roots(data, run)
-        require(git(repo, "rev-parse", "HEAD") in (run["integrationBase"], run["head"]), "集成基线已经变化，需重验")
+        require(git(repo, "rev-parse", "HEAD") in (run["integrationBase"], run["head"]), "集成基线已经变化，需重验"
+                "（其他任务已集成推进集成分支，ff-only 拒绝）")
         if git(repo, "rev-parse", "HEAD") != run["head"]:
             try:
                 git(repo, "merge", "--ff-only", run["head"])
@@ -1003,7 +1020,12 @@ def close_run(root, data, args):
                         "独立评审证据契约不合规: " + str(review["receipt"].get("gateError")))
             if not integrate:
                 anchor = data["repos"][data["tasks"][run["task"]]["repo"]]["integratedHead"]
-                git(run["repo"], "merge-base", "--is-ancestor", anchor, head)
+                try:
+                    git(run["repo"], "merge-base", "--is-ancestor", anchor, head)
+                except (ValueError, subprocess.SubprocessError):
+                    raise ValueError("候选 " + head[:9] + " 基于旧锚点 " + run["integrationBase"][:9] +
+                                     "，集成分支已推进到 " + anchor[:9] + "，不能证明可快进；请 rebase --run " + run["id"] +
+                                     " 重锚后重新 review") from None
             else:
                 # ff 前最后一道：reserve 到 finish 可能隔数小时，用户可能新增了 scope 内的改动
                 hits = check_scope_dirty(data, data["tasks"][run["task"]]["repo"], run["scope"])
@@ -1107,6 +1129,10 @@ def inspect_project(root, data, info, args):
             card = checked_card(data, run)
             require(card["column"] != "done", "提前结单，缺少验收回执")
             head = check_tree(run)
+            if stale_base(run, data):
+                errors.append([run["id"], "候选基于旧锚点 " + run["integrationBase"][:9] + "，同仓其他任务已把集成分支推进到 "
+                               + data["repos"][data["tasks"][run["task"]]["repo"]]["integratedHead"][:9]
+                               + "：先 cancel 活动评审，再 rebase --run " + run["id"] + " 重锚并重新 review"])
             live, session = native.observe(run, card, spaces)
             if write and session.get("agentSessionId"):
                 run["session"] = session
