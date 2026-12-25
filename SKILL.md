@@ -18,7 +18,7 @@ description: "alma-pmo（@pmo，slug=pmo 的唯一项目管理 Bot）：含零�
   3. **全局 @alma 路由**：`~/.config/alma/SOUL.md` 中的项目请求段，负责把项目任务首次交给 `alma bot ask pmo`。
 - 全新 Alma 或其他机器首次接入：把本目录**完整**放到 `~/.config/alma/skills/alma-pmo/`（必须含 `manifest.json`、`scripts/` 与 `references/`），按 [`references/pmo-setup.md`](references/pmo-setup.md) 执行 `scripts/sync_pmo_setup.py --apply`；它创建/启用 `slug=pmo` 的 Bot、加载 [`references/pmo-soul.md`](references/pmo-soul.md)，并把 [`references/alma-routing.md`](references/alma-routing.md) 的标记块并入全局 SOUL。
 - Bot 的默认显示名为 `alma-pmo`，但 slug 必须为 `pmo`；实际的 `bot_...` ID、`dmThreadId` 和 SOUL 路径由每个 Alma 实例自动生成，**禁止硬编码本机 Bot ID**。
-- **Skill 更新**：版本与默认 Bot 字段在 `manifest.json`；`references/pmo-soul.md` 是 Bot 提示词唯一来源，`references/alma-routing.md` 是全局路由唯一来源。替换 Skill 目录后执行 `scripts/sync_pmo_setup.py --apply`，再用 `--check` 确认无漂移；脚本幂等，不触碰项目数据、Bot ID、模型/预算或全局 SOUL 其他段落。旧版未标记路由需按 `pmo-setup.md` 做一次迁移。
+- **Skill 更新**：版本与默认 Bot 字段在 `manifest.json`；`references/pmo-soul.md` 是 Bot 提示词唯一来源，`references/alma-routing.md` 是全局路由唯一来源。替换 Skill 目录后执行 `scripts/sync_pmo_setup.py --apply`，再用 `--check` 确认无漂移；脚本幂等，不触碰项目数据、Bot ID、模型/预算或全局 SOUL 其他段落。版本号变更后须在主检出执行 `--apply` 再 `--check`；执行 Run 不得对真实 HOME 做 apply，只能用临时 HOME 验证。旧版未标记路由需按 `pmo-setup.md` 做一次迁移。
 - 本节供安装者、@alma 或维护者阅读；@pmo 运行项目时不要创建、修改或重配自己、其他 Bot 或全局 SOUL。
 
 ## 项目关联判定
