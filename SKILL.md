@@ -51,7 +51,7 @@ ROOT=~/AlmaProjects/<短名>
 "$PM" --path "$ROOT" status
 ~~~
 
-下列命令都接在同一个入口的 `--path` 后。单仓通常 `--repos app`；`alias=/abs/path` 可把用户已有的仓库/worktree 登记进项目（根检出允许有未提交改动，但 `--scope` 不得与之重叠——**含被 .gitignore 忽略的本地文件**，否则 ff 会静默覆盖且无法找回；执行者对 ignored 路径 `git add -f` 会在冻结时被拒。集成走该仓当前分支的 ff-only。用户在根检出上自行 commit 会让锚点过期，`status` 会提示，用 `rebase --run` 重锚。PMO 仅支持大小写不敏感文件系统或大小写一致的仓库；任务树与根检出须在同一文件系统。）。新建项目由 @pmo 自行 init；开发前固定接口、端口、需求、可修改相对文件和验收方法。由 Coding Agent 写产品代码，不让用户手动建项目。独立任务可分别 `start --mode parallel`；不要重复派发。
+下列命令都接在同一个入口的 `--path` 后。单仓通常 `--repos app`；`alias=/abs/path` 可把用户已有的仓库/worktree 登记进项目（根检出允许有未提交改动，但 `--scope` 不得与之重叠——**含被 .gitignore 忽略的本地文件**，否则 ff 会静默覆盖且无法找回；执行者对 ignored 路径 `git add -f` 会在冻结时被拒。集成走该仓当前分支的 ff-only。用户在根检出上自行 commit、或同仓其他任务 `finish --integrate` 推进集成分支，都会让锚点过期，`status` 会报 drift 指引用 `rebase --run` 重锚。PMO 仅支持大小写不敏感文件系统或大小写一致的仓库；任务树与根检出须在同一文件系统。）。新建项目由 @pmo 自行 init；开发前固定接口、端口、需求、可修改相对文件和验收方法。由 Coding Agent 写产品代码，不让用户手动建项目。独立任务可分别 `start --mode parallel`；不要重复派发。
 
 ~~~text
 card --task F001.T01 --repo api --title "订单接口 · Order API" --brief "原始需求（可含「验收」段）" --scope server.py --scope tests --gate http
@@ -64,6 +64,8 @@ start --task F002.T01 --repo app --kind test --title "只读检查 · Read-only 
 bind --task F009.T01 --pane hc:t13d [--run-id R0024]   # 已运行的 chat 接管已建卡：只登记，不重发、不 board run
 start --dry-run --task F001.T01 --repo api --title "订单接口 · Order API" --brief "…" --scope server.py [--copy]   # 只读预览；card --dry-run 同理
 status [--task F001.T01 | --run R0001]
+recover [--task F001.T01] [--run R0001] [--project]   # 只读恢复视图：卡/Run/回执/锁/集成头 + nextSteps、resumeCommand；不写索引、普通终端可用（--project 仅为兼容 flag）
+migrate-board --from <旧看板ID>   # 写命令：把旧看板仍存在的卡复制到当前主看板 todo 列（同标题跳过、不改旧板、不登记任务，之后用 card --card 登记）
 sync --run R0001
 sync --run R0001 --reopen
 sync --run R0001 --remind
@@ -74,7 +76,7 @@ rework --run R0001 --brief "按退回项修正，提交新版本，重新实测"
 review --run R0004 --brief "按新候选重新独立验证原要求和退回项"
 finish --run R0005 --head <完整新SHA> --evidence "独立评审和证据契约通过"
 finish --run R0004 --head <同一完整新SHA> --evidence "评审、证据、范围及授权" --integrate
-rebase --run R0001   # 外部仓：用户在根检出自行提交后重锚（前置：原执行已停、无活动评审、scope 内无脏）；冲突自动 abort 保留原状
+rebase --run R0001   # 外部仓：锚点过期后重锚——两种情形：用户在根检出自行 commit；同仓其他任务 finish --integrate 推进了集成分支。前置：原执行已停、无活动评审、scope 内无脏；冲突自动 abort 保留原状；成功后旧回执作废必须重新 review
 cancel --run R0006 --reason "用户取消原因"
 ~~~
 
@@ -111,6 +113,7 @@ cancel --run R0006 --reason "用户取消原因"
 - **先 dry-run 再 start**：`start --dry-run …`（参数与真实 start 完全一致）跑完全部只读前置后输出 dryRun 报告：将复用/新建的卡、预估 Run ID、工作树路径、分支、base/integrationBase、scope 命中的脏路径（含 ignored 与同仓其他树）、是否建议 `--copy`、`--copy` 将复制的路径+sha256、workspace 目标、gate/agent 与租约归属。它不写索引、不建树、不建卡、不取租约，普通终端也能用（与 `status` 一样豁免 `require_pmo`）；`card --dry-run` 同理预览将建卡标题、卡体前 5 节与同编号卡冲突。
 - **`git worktree add` 被 herdr 守卫拦截**（报错含 herdr/guard/protected/refus）时，PMO 报错会明确「这是 herdr 对 worktree 的守卫拦截，不是 git 错误」，Run 保留在 `stage=reserved`，不会重复建树。解除方法三选一：① 在 herdr 中为该 workspace 允许 worktree add，然后重试**同一条** start 命令续接；② 在允许的终端按报错给出的命令手工建好任务树，再重试同一 start（直接复用该树）；③ 已在该任务树上运行的 chat 用 `bind --task … --pane <pane> --worktree <树>` 登记接管。
 - 不要绕过守卫直接在根检出操作，也不要换目录/改路径重试；非守卫类 git 错误原样透传，按 git 错误处理。
+- **`--copy` 降级**（仅首次 `start` 可用）：当 `--scope` 与根检出未提交改动重叠、且用户暂时不能提交这些改动时，`start --copy` 把重叠路径的**工作区当前内容**（非 HEAD 版本）复制进任务树，并在 Run 的 `copiedPaths` 记录 `path + sha256`（来源 `root-workspace`）；执行者在其上继续改并提交。`finish --integrate` 时对这些路径 stash → ff → pop：用户中途又改了同一文件（sha 与记录不符）则拒绝集成；pop 冲突则保留 `stash@{0}` 并报错指引（接受任务版本：`git reset -q -- <f> && git checkout -- <f> && git stash drop`；要保留自己的改动则手工合并后 `git stash drop`）；此时 ff 已完成，处理后重试同一条 `finish` 直接结算。不带 `--copy` 行为不变（仍拒绝）。
 
 ## 验收证据契约
 
@@ -129,7 +132,7 @@ EVIDENCE: gate=browser | result=PASS | method=alma browser | target=http://127.0
 
 ## 恢复、团队与边界
 
-- 执行后分段等，先 `status`，再按 Run `sync`。Doing 长时间无进展、卡停但 Agent 未完、身份不一致时先查原 Pane，不能因 idle 就完成。发生中断只重试完全相同管理命令；出现待确认的外部操作先查原卡，不另派。仅原会话已停且缺回执可 `sync --run ID --remind` 补证一次；卡被提前移到 Done 或 Doing 停滞时，核实原会话回执后 `sync --run ID --reopen` 只恢复 Review，不算通过。普通追问不另建 Run。
+- 执行后分段等，先 `status`，再按 Run `sync`。`status`/`recover` 输出 `resumeCommand`（`alma://thread/<控制线程ID>`）与 `controlThread`；用户追问「继续 X 项目」时 @alma 按 [`references/alma-routing.md`](references/alma-routing.md) 路由回原控制线程（`alma thread notify`），不新开 PMO 会话。Doing 长时间无进展、卡停但 Agent 未完、身份不一致时先查原 Pane，不能因 idle 就完成。发生中断只重试完全相同管理命令；出现待确认的外部操作先查原卡，不另派。仅原会话已停且缺回执可 `sync --run ID --remind` 补证一次；卡被提前移到 Done 或 Doing 停滞时，核实原会话回执后 `sync --run ID --reopen` 只恢复 Review，不算通过。普通追问不另建 Run。
 - 评审失败先 reject 评审 Run，再 rework 原实现 Run，保留原 SHA，禁止用新业务编号躲避。连续三次失败先阻塞，分析新策略再 rework 加 `--resolution`。评审成功先 finish 评审，再以固定 SHA 按授权快进登记的集成分支。外部仓 `rebase --run` 重锚后候选 SHA 已变，旧回执作废，必须重新 `review`。`finish --integrate` 前会再查一次 scope∩dirty（含 ignored 与同仓其他树），根检出命中则拒绝且 pending 自动撤回，可直接重试。无回执、证据不合规、未验收、失败、被替代、取消、部分仓通过都不等于功能交付。取消先处理关联评审；`cancelPending` 不是已取消，先核实实际停止再重试 cancel；保留未提交变更和树。
 - 归档回读不等于恢复成功。live、已归档、仅 shell、离线、丢失与冲突分开。只剩缓存不能冒充原会话，不能强制改 Session 标识或使用他人的 Pane。
 - `--mode single|parallel` 是调度；`--executor direct|swarm|legion` 是执行方式，默认 direct。一个 Run 只用一种。Lead 只协调，不重复启动。Subagent 只向父调用回报。团队由卡片里的唯一协调会话使用原生技能派发，必须在回收会话前 `sync --run ID --team <真实 sw_ 或 op_ ID>`；Swarm Message Board、Legion Operation Board 不是 Kanban。
