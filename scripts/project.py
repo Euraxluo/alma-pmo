@@ -1,7 +1,7 @@
 """alma-pmo V3 · 项目运行时脚本（由 @pmo 在 Alma 工具调用内执行）。
 
 命令：init / card（别名 intake）/ start / status / sync / review / continue / rework / rebase / finish / reject / cancel /
-migrate-board（把旧看板仍存在的卡复制到主看板 todo 列，不改旧板）
+recover（只读恢复入口）/ migrate-board（把旧看板仍存在的卡复制到主看板 todo 列，不改旧板）
 
 card（intake）——先建卡、不建 worktree、不依赖 Herdr Workspace：
     project.py --path <项目根> card --task F001.T01 --repo <alias> --title "<标题>" --brief "<需求>"
@@ -17,6 +17,11 @@ start：登记任务、预留工作树与主卡并派工；同一 task 重复 st
 其余命令均以 --run 指定 Run；status 只读，finish/reject/cancel 结算，rebase 为外部仓重锚恢复路径。
 写锁：所有写命令（含 sync）在 validate_index 之后调用 ensure_writer；索引顶 controlThread 记录持有线程与租约，
 另一 PMO 线程在租约有效期内写入会被拒绝；status 只读输出 controlThread。
+
+recover（`recover --project` 等价）：机器重启/会话丢失后只读找回现场。先 status 再 sync 原卡，不重复派工：
+不 save、不改索引、不建 worktree、不派工、不 acquire/release 租约。输出 project/board/root、controlThread（mine/expired）、
+counts、cards、活跃 runs 与 nextSteps（0 卡→先 card；pending 或 stage != attached→核实现场后用原命令重试；
+运行中/评审中→status --run / sync --run；todo 的 intake 卡未派工→start）。
 """
 
 import argparse
@@ -28,6 +33,7 @@ import json
 import math
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -1146,6 +1152,95 @@ def inspect_project(root, data, info, args):
                 controlThread=lease_state(data), active=active, history=history, errors=errors)
 
 
+def _resume_command(data, run):
+    """中断 Run 的续接命令文本：只复述原命令（start/finish/cancel 幂等续接），不另起派工。"""
+    ident = run["id"]
+    action = run.get("action", "start")
+    if run.get("pending"):
+        outcome = run["pending"].get("outcome")
+        integrate = " --integrate" if run["pending"].get("integrate") else ""
+        if outcome == "cancelled":
+            return 'cancel --run %s --reason "%s"' % (ident, run["pending"].get("note", "<原取消原因>"))
+        if outcome in ("accepted", "rejected"):
+            return ('%s --run %s --head %s --evidence "%s"' % (
+                "finish" if outcome == "accepted" else "reject", ident, run.get("head") or "<HEAD>",
+                run["pending"].get("note", "<原验收结论>"))) + integrate
+    if run.get("reviewOf"):
+        parent = run_by_id(data, run["reviewOf"])
+        base = '%s --run %s --brief "%s"' % (action if action in ("review", "continue") else "review", parent["id"],
+                                             run.get("brief", "<原说明>"))
+    elif action in ("review", "continue", "rework") and run.get("previous"):
+        base = '%s --run %s --brief "%s"' % (action, run["previous"], run.get("brief", "<原说明>"))
+    else:
+        task = data["tasks"][run["task"]]
+        parts = ["start", "--task", run["task"], "--repo", task["repo"], "--title", task["title"],
+                 "--brief", run.get("brief") or task.get("intake", {}).get("dispatchBrief") or "<原派工说明>"]
+        for item in run.get("scope") or task.get("intake", {}).get("scope") or []:
+            parts += ["--scope", item]
+        base = " ".join(shlex.quote(str(part)) for part in parts)
+    extra = " --integrate" if (run.get("pending") or {}).get("integrate") else ""
+    return base + extra
+
+
+def recover_project(root, data, info, args):
+    """只读恢复入口：复用 inspect_project 的检查（write=False），不改索引、不派工、不动租约。"""
+    view = inspect_project(root, data, info, args)
+    cards = {card["id"]: card for card in info["cards"]}
+    task_of = {task.get("cardId"): name for name, task in data["tasks"].items() if task.get("cardId")}
+    runs_of = {}
+    for run in data["runs"]:
+        if run["state"] not in CLOSED and run.get("cardId"):
+            runs_of.setdefault(run["cardId"], []).append(run["id"])
+    listed = [dict(id=card["id"], title=card.get("title"), column=card.get("column"), chat=bool(card.get("chat")),
+                   task=task_of.get(card["id"]), run=runs_of.get(card["id"], []))
+              for card in info["cards"] if card.get("column") != "done" or card["id"] in runs_of]
+    listed.sort(key=lambda item: ({"todo": 0, "doing": 1, "review": 2}.get(item["column"], 3), item["id"]))
+    interrupted, watching, resume = [], [], {}
+    for run in data["runs"]:
+        if run["state"] in CLOSED:
+            continue
+        item = dict(id=run["id"], task=run["task"], state=run["state"], stage=run.get("stage"),
+                    column=cards.get(run.get("cardId"), {}).get("column"), pending=run.get("pending"),
+                    reviewOf=run.get("reviewOf"))
+        match = next((active for active in view["active"] if active["run"] == run["id"]), None)
+        if match:
+            item.update(live=match.get("live"), stalled=match.get("stalled"), verdict=match.get("verdict"))
+        if run.get("pending") or run["stage"] != "attached":
+            interrupted.append(item)
+            resume[run["id"]] = _resume_command(data, run)
+        else:
+            watching.append(item)
+    prefix = "project.py --path " + shlex.quote(str(data["root"]))
+    steps = []
+    if not info["cards"]:
+        steps.append(dict(reason="看板无卡：先建卡再派工", command=(
+            prefix + ' card --task Fxxx.Txx --repo <alias> --title "<标题>" --brief "<需求>" --scope <相对路径>')))
+    for run in interrupted:
+        note = ("操作中断：核实现场后用原命令重试" if run["pending"] else
+                "派工中断在 %s：先对账看板/工作树，再用原 start 命令续接（幂等，不建第二张卡）" % run["stage"])
+        steps.append(dict(run=run["id"], reason=note, command=prefix + " status --run " + run["id"]))
+        steps.append(dict(run=run["id"], reason=note, command=prefix + " " + resume[run["id"]]))
+    for run in watching:
+        if run["column"] in ("doing", "review") or run["state"] in ("running", "starting", "waiting_review"):
+            steps.append(dict(run=run["id"], reason="执行进行中：只观察，不重派", command=prefix + " status --run " + run["id"]))
+            steps.append(dict(run=run["id"], reason="核实后对账进度", command=prefix + " sync --run " + run["id"]))
+    for item in listed:
+        task = data["tasks"].get(item["task"]) if item["task"] else None
+        if item["column"] == "todo" and task and task.get("intake") and not item["run"] and not task.get("current"):
+            intake = task["intake"]
+            parts = [prefix, "start", "--task", item["task"], "--repo", task["repo"], "--title", task["title"], "--brief", "<派工说明>"]
+            for scope in intake.get("scope") or []:
+                parts += ["--scope", scope]
+            steps.append(dict(card=item["id"], reason="待办卡尚未派工",
+                              command=prefix + " " + " ".join(shlex.quote(str(part)) for part in parts[1:])))
+    control = view.get("controlThread") or lease_state(data)
+    control["expired"] = not control.get("active", False)
+    return dict(schema=view["schema"], project=data["projectId"], board=data["boardId"], root=data["root"], readOnly=True,
+                counts=view["counts"], controlThread=control, cards=listed,
+                countsDetail=dict(cards=len(listed), activeRuns=len(interrupted) + len(watching), interrupted=len(interrupted)),
+                runs=interrupted + watching, nextSteps=steps, errors=view["errors"])
+
+
 def parse():
     parser = argparse.ArgumentParser(description="alma-pmo V3 · 一张交付主卡，多轮可追溯执行")
     parser.add_argument("--path", required=True, type=Path)
@@ -1189,6 +1284,10 @@ def parse():
             repair = view.add_mutually_exclusive_group()
             repair.add_argument("--reopen", action="store_true", help="核实已停原会话真实回执后恢复 Review")
             repair.add_argument("--remind", action="store_true", help="续原卡补证一次，不重新启动")
+    recover = commands.add_parser("recover", help="只读恢复入口：重启/会话丢失后找回现场，不派工")
+    recover.add_argument("--project", action="store_true", help="兼容 flag，无效果：recover 始终针对 --path 项目")
+    recover.add_argument("--task", help="只看指定任务")
+    recover.add_argument("--run", help="只看指定 Run")
     migrate = commands.add_parser("migrate-board", help="把旧看板仍存在的卡复制到主看板 todo 列（只复制，不改旧板）")
     migrate.add_argument("--from", required=True, dest="source", help="旧看板 ID，如 b_xxx")
     reb = commands.add_parser("rebase")
@@ -1216,7 +1315,7 @@ def main():
     args = parse()
     if args.action == "intake":
         args.action = "card"
-    if args.action != "status":
+    if args.action not in ("status", "recover"):
         native.require_pmo()
     root = args.path.expanduser().resolve()
     if args.action == "init":
@@ -1224,7 +1323,7 @@ def main():
     with locked(root):
         data = read_index(root)
         if data["schema"] == 2:
-            require(args.action == "status", "旧项目只读，不自动迁移")
+            require(args.action in ("status", "recover"), "旧项目只读，不自动迁移")
             return inspect_project(root, data, board(data), args)
         info = validate_index(data)
         if args.action in ("status", "sync"):
@@ -1236,6 +1335,8 @@ def main():
             if args.action == "sync":
                 ensure_writer(data)  # sync 会写回 session/signal/team，属于写命令
             return inspect_project(root, data, info, args)
+        if args.action == "recover":
+            return recover_project(root, data, info, args)  # 只读：不 ensure_writer、不 save
         ensure_writer(data)
         if args.action == "rebase":
             return rebase_run(root, data, args)
