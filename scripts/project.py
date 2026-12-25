@@ -527,6 +527,7 @@ def worker_message(data, run):
 
 def reserve(root, data, args, info):
     parent = run_by_id(data, args.run) if args.action != "start" else None
+    intake = None  # 仅首次派工分支会赋值；parent 路径（review/continue/rework）必须保持 None
     if parent:
         require(not parent.get("reviewOf"), "请使用实现或测试 Run ID")
         child = unique([item for item in data["runs"] if item.get("previous") == args.run
