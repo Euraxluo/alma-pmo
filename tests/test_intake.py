@@ -29,9 +29,13 @@ class FakeBoard:
     def __init__(self, cards):
         self.cards = list(cards)
         self.calls = []
+        self.thread_project = {}
+        self.control_calls = []
 
     def alma(self, *args):
         """模拟 `alma board add/edit/run/send/move`，维护看板卡片状态。"""
+        if args[:2] in (("thread", "info"), ("project", "assign")):
+            return self.alma_control(*args)  # 控制线程归属调用不计入业务 calls
         self.calls.append(args)
         if args[:2] == ("board", "add"):
             ident = "c_%d" % (len(self.cards) + 1)
@@ -52,6 +56,14 @@ class FakeBoard:
                 target["column"] = args[3]
             return ""
         raise AssertionError("unexpected alma " + " ".join(args[:3]))
+
+    def alma_control(self, *args):
+        """ensure_writer 的控制线程归属：thread info 查归属、project assign 归入项目。"""
+        self.control_calls.append(args)
+        if args[:2] == ("thread", "info"):
+            return json.dumps(dict(id=args[2], workspaceId=self.thread_project.get(args[2])))
+        self.thread_project[args[2]] = args[3]
+        return ""
 
     @staticmethod
     def set_flags(item, rest):

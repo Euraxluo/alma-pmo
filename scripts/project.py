@@ -21,7 +21,9 @@ start：登记任务、预留工作树与主卡并派工；同一 task 重复 st
 （锚点过期两种来源：用户在根检出自行 commit；同仓其他任务 finish --integrate 推进集成分支。判定依据是 Run 自己的
 integrationBase 是否等于根检出 HEAD；成功后 base/integrationBase 换为新锚点、旧回执作废、必须重新 review）。
 写锁：所有写命令（含 sync）在 validate_index 之后调用 ensure_writer；索引顶 controlThread 记录持有线程与租约，
-另一 PMO 线程在租约有效期内写入会被拒绝；status 只读输出 controlThread。
+另一 PMO 线程在租约有效期内写入会被拒绝；status 只读输出 controlThread。首次取得租约或换手时把控制线程
+alma project assign 归入本项目（幂等；失败只记 assignError，status errors 提示，不阻塞写命令）。
+status/recover 顶层输出 resumeCommand（alma://thread/<控制线程>）、boardId、activeRuns。
 
 recover（`recover --project` 等价）：机器重启/会话丢失后只读找回现场。先 status 再 sync 原卡，不重复派工：
 不 save、不改索引、不建 worktree、不派工、不 acquire/release 租约。输出 project/board/root、controlThread（mine/expired）、
@@ -119,11 +121,37 @@ def ensure_writer(data):
     if holder and holder["threadId"] != mine:
         remaining = max(1, math.ceil((_lease_time(holder["leaseUntil"]) - now).total_seconds()))
         raise ValueError("项目正由另一 PMO 会话写入：线程 %s 持有写锁，剩余约 %d 秒（leaseUntil %s）；"
-                         "请等其完成或租约过期后重试，status 可查看 controlThread"
-                         % (holder["threadId"], remaining, holder["leaseUntil"]))
+                         "请等其完成或租约过期后重试，status 可查看 controlThread；"
+                         "续接请回原控制线程 alma://thread/%s 或 alma thread notify %s \"<追问>\""
+                         % (holder["threadId"], remaining, holder["leaseUntil"], holder["threadId"], holder["threadId"]))
     acquired = (holder.get("acquiredAt") if holder else None) or now.isoformat(timespec="seconds")
+    if not holder or holder["threadId"] != mine or not (
+            data.get("controlThreadProject") or {}).get("threadId") == mine:
+        _assign_control_thread(data, mine, now)
     data["controlThread"] = lease_record(mine, acquired, now)
     return data["controlThread"]
+
+
+def _assign_control_thread(data, thread_id, now):
+    """首次取得租约或换手时，把控制线程归入本项目（幂等）。失败不阻塞写命令：只记 assignError，status 提示。"""
+    record = dict(threadId=thread_id, state="skipped", at=now.isoformat(timespec="seconds"))
+    if data.get("projectId"):
+        try:
+            record["state"] = native.project_assign(thread_id, data["projectId"])
+        except (ValueError, OSError, KeyError, subprocess.SubprocessError) as exc:
+            data["assignError"] = dict(threadId=thread_id, projectId=data["projectId"], message=str(exc)[:200],
+                                       at=record["at"])
+            return
+    data.pop("assignError", None)
+    data["controlThreadProject"] = record
+
+
+def control_view(data):
+    """status/recover 共用：控制线程续接入口。"""
+    control = lease_state(data)
+    thread_id = control.get("threadId")
+    return dict(resumeCommand="alma://thread/" + thread_id if thread_id else None,
+                boardId=data["boardId"], controlThreadState=native.thread_state(thread_id) if thread_id else None)
 
 
 def lease_state(data):
@@ -1189,6 +1217,12 @@ def inspect_project(root, data, info, args):
                     readOnly=True, schema=2, runs=[{key:run.get(key) for key in
                     ("id", "task", "state", "cardId", "paneId", "head")} for run in selected], errors=[])
     registered = {run.get("cardId") for run in data["runs"]} | {task.get("cardId") for task in data["tasks"].values()}
+    assign_error = data.get("assignError")
+    if assign_error:
+        errors.append([assign_error["threadId"], "控制线程 %s 未归入本项目（%s）：alma project show 看不到该 PMO 会话；"
+                       "可在该线程重试写命令，或手动 alma project assign %s %s"
+                       % (assign_error["threadId"], assign_error["message"], assign_error["threadId"],
+                          assign_error["projectId"])])
     for ident in cards.keys() - registered:
         errors.append([ident, "未登记卡片，需按范围对账"])
     # 外部仓 drift 提示：用户在根检出上自己 commit 后 HEAD≠锚点，所有 start/finish 会被 verify_roots 拒绝
@@ -1283,7 +1317,8 @@ def inspect_project(root, data, info, args):
                 tasks=len(data["tasks"]),
                 deliveries=sum(1 for task in data["tasks"].values()
                                if task.get("current") and run_by_id(data, task["current"])["state"] == "accepted"),
-                controlThread=lease_state(data), active=active, history=history, errors=errors)
+                controlThread=lease_state(data), active=active, history=history, errors=errors,
+                activeRuns=[item["run"] for item in active], assignError=assign_error, **control_view(data))
 
 
 def _resume_command(data, run):
@@ -1373,10 +1408,22 @@ def recover_project(root, data, info, args):
                               command=prefix + " " + " ".join(shlex.quote(str(part)) for part in parts[1:])))
     control = view.get("controlThread") or lease_state(data)
     control["expired"] = not control.get("active", False)
-    return dict(schema=view["schema"], project=data["projectId"], board=data["boardId"], root=data["root"], readOnly=True,
+    if control["threadId"] and control["expired"]:
+        if view.get("controlThreadState") == "archived":
+            steps.insert(0, dict(reason="原控制线程 %s 已归档：找不到可续接会话，才用 alma bot ask pmo 新开" % control["threadId"],
+                                 command='alma bot ask pmo --title "<项目简称>" "<追问>"'))
+        else:
+            steps.insert(0, dict(reason="控制线程租约已过期但线程仍在：先在原线程追问，不要新开 PMO 会话",
+                                 command=prefix + " status", thread=control["threadId"],
+                                 notify='alma thread notify %s "<继续/追问 %s：…>"' % (control["threadId"], data["name"]),
+                                 resume=view["resumeCommand"]))
+    return dict(schema=view["schema"], project=data["projectId"], board=data["boardId"], boardId=data["boardId"],
+                root=data["root"], readOnly=True, assignError=view.get("assignError"),
                 counts=view["counts"], controlThread=control, cards=listed,
                 countsDetail=dict(cards=len(listed), activeRuns=len(interrupted) + len(watching), interrupted=len(interrupted)),
-                runs=interrupted + watching, nextSteps=steps, errors=view["errors"])
+                runs=interrupted + watching, nextSteps=steps, errors=view["errors"],
+                resumeCommand=view["resumeCommand"], controlThreadState=view.get("controlThreadState"),
+                activeRuns=[item["id"] for item in interrupted + watching])
 
 
 def parse():

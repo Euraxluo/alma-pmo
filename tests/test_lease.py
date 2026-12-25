@@ -32,6 +32,8 @@ class LeaseCase(unittest.TestCase):
         (self.repo / ".git").mkdir(parents=True)
         self.calls = []
         self.cards = []
+        self.thread_project = {}  # 线程 → 已归入的 project
+        self.control_calls = []
         self.stack = contextlib.ExitStack()
         self.addCleanup(self.stack.close)
         self.stack.enter_context(mock.patch.dict(os.environ, ENV))
@@ -56,9 +58,17 @@ class LeaseCase(unittest.TestCase):
             return dict(board=dict(id=BOARD, cwd=str(self.root), parallel=0, follow=None, counts={}), cards=list(self.cards))
         if endpoint == "workspaces":
             return [dict(id="ws_1", path=str(self.root))]
+        if endpoint.startswith("boards/cards/"):
+            return {"card": next((c for c in self.cards if c["id"] == endpoint.split("/")[-1]), None)}
         raise AssertionError("unexpected GET " + endpoint)
 
     def fake_alma(self, *args):
+        if args[:2] in (("thread", "info"), ("project", "assign")):  # 控制线程归属，不计入业务 calls
+            self.control_calls.append(args)
+            if args[:2] == ("thread", "info"):
+                return json.dumps(dict(id=args[2], workspaceId=self.thread_project.get(args[2])))
+            self.thread_project[args[2]] = "ws_1"
+            return ""
         self.calls.append(args)
         if args[:2] == ("board", "add"):
             self.cards.append(dict(id="c_%d" % (len(self.cards) + 1), boardId=BOARD, title=args[3], column="todo",
@@ -102,6 +112,108 @@ class LeaseCase(unittest.TestCase):
     def clock(self, moment):
         """固定 project.datetime.now()。"""
         self.patch("project.datetime.datetime", mock.Mock(wraps=datetime.datetime, now=lambda tz=None: moment))
+
+    def assign_calls(self):
+        return [c for c in self.control_calls if c[:2] == ("project", "assign")]
+
+    def patch_assign_failure(self, times=10**9):
+        state = dict(left=times)
+
+        def broken(*args):
+            if state["left"] > 0:
+                state["left"] -= 1
+                raise ValueError("HTTP 500")
+            return "assigned"
+        self.patch("native.project_assign", broken)
+
+    # ---- project_assign 幂等 / 失败不阻塞 ----
+    def test_first_acquire_assigns_thread_once_and_renewal_skips(self):
+        self.acquire()
+        self.acquire()
+        self.patch("native.project_assign", mock.Mock(side_effect=AssertionError("同线程续租不得再查归属")))
+        self.acquire()
+        self.assertEqual(len(self.assign_calls()), 1)
+        self.assertEqual(self.read()["controlThreadProject"]["state"], "assigned")
+        self.assertNotIn("assignError", self.read())
+
+    def test_takeover_assigns_new_thread_only(self):
+        self.acquire()
+        base = utc().replace(microsecond=0)
+        self.clock(base + datetime.timedelta(seconds=101))
+        self.acquire("t_other")
+        self.assertEqual([c[2] for c in self.assign_calls()], ["t_owner", "t_other"])
+        self.assertEqual(self.read()["controlThreadProject"]["threadId"], "t_other")
+
+    def test_already_assigned_thread_skips_assign_call(self):
+        self.thread_project["t_owner"] = "ws_1"
+        self.acquire()
+        self.assertEqual(self.assign_calls(), [])
+        self.assertEqual(self.read()["controlThreadProject"]["state"], "already")
+
+    def test_assign_failure_does_not_block_write_and_status_reports_it(self):
+        self.patch_assign_failure()
+        report = self.run_main(["card", "--task", "F001.T01", "--repo", "skill", "--title", "t", "--brief", "b"])
+        self.assertEqual(report["card"], "c_1", "assign 失败不得阻塞写命令")
+        self.assertIn("F001.T01", self.read()["tasks"])
+        stored = self.read()
+        self.assertEqual(stored["assignError"]["threadId"], "t_owner")
+        self.assertEqual(stored["controlThread"]["threadId"], "t_owner")
+        self.assertNotIn("controlThreadProject", stored, "assign 失败不记归属，下次写命令重试")
+        self.patch("native.thread_state", lambda ident: "exists")
+        view = self.run_main(["status"])
+        self.assertTrue(any("未归入本项目" in e[1] and "alma project assign t_owner ws_1" in e[1] for e in view["errors"]), view["errors"])
+        self.assertEqual(view["assignError"]["threadId"], "t_owner")
+        self.assertEqual(self.run_main(["status"])["errors"], [e for e in view["errors"] if "未归入" in e[1]])
+
+    def test_assign_error_clears_after_success(self):
+        self.patch_assign_failure(times=1)  # 首次失败；下一次写命令重试成功
+        self.acquire()
+        self.assertIn("assignError", self.read())
+        self.acquire()
+        self.assertNotIn("assignError", self.read())
+
+    def test_lease_rejection_message_points_back_to_control_thread(self):
+        self.acquire()
+        self.data = self.read()
+        with mock.patch.dict(os.environ, {"ALMA_THREAD_ID": "t_other"}):
+            with self.assertRaises(ValueError) as caught:
+                project.ensure_writer(self.data)
+        self.assertIn("alma://thread/t_owner", str(caught.exception))
+        self.assertIn("alma thread notify t_owner", str(caught.exception))
+
+    # ---- status / recover 输出 resumeCommand / boardId / activeRuns ----
+    def test_status_outputs_resume_command_board_active_runs(self):
+        self.acquire()
+        self.patch("native.thread_state", lambda ident: "exists")
+        view = self.run_main(["status"])
+        self.assertEqual((view["resumeCommand"], view["boardId"], view["activeRuns"]), ("alma://thread/t_owner", BOARD, []))
+        self.assertEqual(view["controlThread"]["threadId"], "t_owner")
+        self.assertEqual((view["controlThreadState"], view["board"]), ("exists", BOARD))
+
+    def test_status_without_control_thread_has_no_resume_command(self):
+        view = self.run_main(["status"])
+        self.assertEqual((view["resumeCommand"], view["activeRuns"], view["controlThreadState"]), (None, [], None))
+
+    def test_status_active_runs_lists_open_runs(self):
+        self.run_main(["card", "--task", "F001.T01", "--repo", "skill", "--title", "t", "--brief", "b"])
+        run = dict(id="R0001", task="F001.T01", kind="implement", executor="direct", state="running", stage="attached",
+                   writer=True, agent=None, cardId="c_1", paneId="p1", worktree=str(self.root / ".worktrees/skill/tR0001"),
+                   treeId="tR0001", workspaceId=None, workspaceFolder=str(self.repo), title="[F001.T01] t", action="start",
+                   brief="b", mode="single", scope=[], gate="git", session={},
+                   repo=str(self.repo), branch="task/R0001", base=REPO_HEAD, integrationBase=REPO_HEAD, started="2026-01-01T00:00:00Z",
+                   executionContext={})
+        self.data = self.read()
+        self.data["tasks"]["F001.T01"].update(first="R0001", current="R0001")
+        self.data["runs"].append(run)
+        project.save(self.root, self.data)
+        card = next(c for c in self.cards if c["id"] == "c_1")
+        card.update(column="doing", cwd=run["worktree"], workspace=run["workspaceId"], body="b",
+                    chat=dict(paneId="p1", workspaceId=None))
+        self.patch("project.check_tree", lambda r: REPO_HEAD)
+        self.patch("native.observe", lambda *a: ("running", dict(agentSessionId="s1", paneId="p1", agent=None)))
+        view = self.run_main(["status"])
+        self.assertEqual(view["activeRuns"], ["R0001"])
+        self.assertEqual(view["resumeCommand"], "alma://thread/t_owner")
 
     # ---- ensure_writer 单元 ----
     def test_lease_seconds_env_override(self):
@@ -213,7 +325,9 @@ class LeaseCase(unittest.TestCase):
         control = self.read()["controlThread"]
         self.assertEqual(control["threadId"], "t_other")
         self.assertEqual(report["card"], "c_1")
-        self.assertEqual(len(self.calls), 1, "接管后业务逻辑正常执行")
+        self.assertEqual([c[:2] for c in self.calls], [("board", "add")], "接管后业务逻辑正常执行")
+        self.assertNotIn("assignError", self.read())
+        self.assertEqual(self.thread_project, {"t_owner": "ws_1", "t_other": "ws_1"}, "换手时新控制线程归入项目")
 
     def test_status_reports_control_thread_without_touching_index(self):
         holder = self.acquire()
@@ -240,6 +354,7 @@ class LeaseCase(unittest.TestCase):
         control = self.read()["controlThread"]
         self.assertEqual(control["threadId"], "t_owner")
         self.assertEqual(set(control), {"threadId", "acquiredAt", "leaseUntil", "updatedAt"})
+        self.assertEqual(self.assign_calls(), [("project", "assign", "t_owner", "ws_1")])
         self.assertIn("F001.T01", self.read()["tasks"])
 
 

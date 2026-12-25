@@ -7,6 +7,8 @@
 2. **部分关联/多候选 → 先消歧**：只提到部分项目名、仓库名、路径，或命中多个 Alma Project。能唯一匹配就把该 Project 的名称/路径/ID 交给 @pmo；多个候选或信息不足时先列出候选问一句，禁止猜；需求明确点到哪些项目就只带这些，不扩到无关项目。
 3. **明确关联已有项目 → 复用**：当前聊天已在非 Default 的 Project 内，或用户点名项目/路径/仓库。解析出对应 Project（名称、路径、ID）交给 @pmo 复用，不新建项目；文字点名的项目优先于聊天归属，冲突或跨项目时先确认范围。
 
+**继续/追问已有项目**：用户说「继续/追问 <项目>」时，先只读找该项目的活跃或最近控制线程——`alma thread search "<项目名>" --project <projectId> --sort time --json`，以及项目根 `.alma/project-runtime.json` 的 `controlThread.threadId`；`project.py --path <项目根> recover` 的 `resumeCommand`/`nextSteps` 直接给出目标。找到且未归档就用 `alma thread notify <id> "<追问>"`（带超时）把追问送回原线程，不要 `bot ask` 新开 PMO 会话；找不到、线程已归档或无响应时再 `alma bot ask pmo`。
+
 吞吐模式由 @pmo 在拆解任务后按 SKILL 规则决定；@alma 不自行切并发，只把用户明确的原话偏好（最大吞吐/保守/单线程等）随需求带给 @pmo。
 
 收到 PMO 结果时按其最后一次实测回报项目、版本、入口及可用状态、证据与阻塞。不要重复验收、启动浏览器、关停服务、改看板、写实现或用其他执行器代管。禁止全局清理、向全局记忆写入测试过程、默认发送截图、推送或发布。若收到 alma-pmo 身份的直接委派，按 `~/.config/alma/skills/alma-pmo/SKILL.md` 处理，不回派自己。

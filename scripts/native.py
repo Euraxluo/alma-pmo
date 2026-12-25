@@ -92,6 +92,32 @@ def require_pmo():
                 for part in item["message"].get("parts", [])), "无法核实 PMO 当前工具调用，不执行写入")
 
 
+def thread_info(thread_id):
+    require(re.fullmatch(r"[A-Za-z0-9_-]+", thread_id or ""), "线程 ID 无效")
+    info = json.loads(alma("thread", "info", thread_id, "--json"))
+    require(info.get("id") == thread_id, "线程不存在或身份不符")
+    return info
+
+
+def thread_state(thread_id):
+    """只读：控制线程现状 exists / archived / unknown（线程不存在或 CLI 不可用均记 unknown，不抛）。"""
+    try:
+        info = thread_info(thread_id)
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return "unknown"
+    return "archived" if info.get("archivedAt") or info.get("isArchived") else "exists"
+
+
+def project_assign(thread_id, project_id):
+    """把控制线程归入项目（alma project show 可见）。幂等：已归属返回 already 不再调用；失败抛 ValueError。"""
+    require(re.fullmatch(r"[A-Za-z0-9_-]+", project_id or ""), "项目 ID 无效")
+    if thread_info(thread_id).get("workspaceId") == project_id:
+        return "already"
+    alma("project", "assign", thread_id, project_id)
+    require(thread_info(thread_id).get("workspaceId") == project_id, "assign 后线程仍未归属本项目")
+    return "assigned"
+
+
 def workspaces():
     return get("herdr/workspaces")["workspaces"]
 

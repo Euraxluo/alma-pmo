@@ -48,6 +48,21 @@ class RecoverCase(unittest.TestCase):
         self.mock("native.git", self.fake_git)
         self.mock("project.git", self.fake_git)
         self.mock("native.workspaces", lambda: [dict(workspace_id="hc:1", folder=str(self.repo), label="ws")])
+        self.thread_project = {}
+        self.assign_calls = []
+
+        def fake_alma(*args):
+            self.assign_calls.append(args)
+            if args[:2] == ("thread", "info"):
+                return json.dumps(dict(id=args[2], workspaceId=self.thread_project.get(args[2]),
+                                       archivedAt="2026-01-01T00:00:00.000Z" if args[2] in self.archived else None))
+            if args[:2] == ("project", "assign"):
+                self.thread_project[args[2]] = args[3]
+                return ""
+            raise AssertionError("unexpected alma " + " ".join(args[:3]))
+        self.archived = set()
+        self.mock("native.alma", fake_alma)
+        self.mock("project.alma", lambda *a: (_ for _ in ()).throw(AssertionError("recover 不得调用 alma")))
         self.mock("native.observe", lambda run, card, spaces: (run.get("live", "running"),
                                                                 dict(agentSessionId="s_" + run["id"], paneId=run["paneId"], agent=run["agent"])))
         self.mock("project.ensure_writer", lambda data: (_ for _ in ()).throw(AssertionError("recover 不得取写锁")))
@@ -244,6 +259,46 @@ class RecoverCase(unittest.TestCase):
         control = self.recover()["controlThread"]
         self.assertEqual((control["threadId"], control["mine"], control["active"]), ("t_other", False, False))
         self.assertTrue(control["expired"])
+
+    # resumeCommand / boardId / activeRuns / 追问路由
+    def test_outputs_resume_command_board_active_runs(self):
+        self.intake()
+        self.attached()
+        self.data["controlThread"] = project.lease_record("t_me", "2026-01-01T00:00:00+00:00")
+        project.save(self.root, self.data)
+        report = self.recover()
+        self.assertEqual(report["resumeCommand"], "alma://thread/t_me")
+        self.assertEqual(report["boardId"], BOARD)
+        self.assertEqual(report["activeRuns"], ["R0001"])
+        self.assertEqual(report["controlThread"]["threadId"], "t_me")
+        self.assertEqual(report["controlThreadState"], "exists")
+        self.assertFalse(any(c[:2] == ("project", "assign") for c in self.assign_calls), "recover 只读，不得 assign")
+        self.assertFalse(any("bot ask" in s["command"] or "thread notify" in s.get("notify", "") for s in report["nextSteps"]))
+
+    def test_expired_lease_but_thread_alive_routes_followup_to_original_thread(self):
+        self.intake()
+        self.attached()
+        self.data["controlThread"] = dict(threadId="t_old", leaseUntil="2020-01-01T00:00:00+00:00")
+        project.save(self.root, self.data)
+        report = self.recover()
+        step = report["nextSteps"][0]
+        self.assertEqual(step["thread"], "t_old")
+        self.assertIn("alma thread notify t_old", step["notify"])
+        self.assertIn("不要新开", step["reason"])
+        self.assertEqual(step["resume"], "alma://thread/t_old")
+        self.assertFalse(any("bot ask" in s["command"] for s in report["nextSteps"]), "线程仍在不得建议新开 PMO 会话")
+
+    def test_expired_lease_and_archived_thread_falls_back_to_bot_ask(self):
+        self.data["controlThread"] = dict(threadId="t_old", leaseUntil="2020-01-01T00:00:00+00:00")
+        project.save(self.root, self.data)
+        self.archived.add("t_old")
+        step = self.recover()["nextSteps"][0]
+        self.assertIn("已归档", step["reason"])
+        self.assertIn("alma bot ask pmo", step["command"])
+
+    def test_no_control_thread_gives_no_routing_step(self):
+        steps = self.recover()["nextSteps"]
+        self.assertFalse(any("thread notify" in s.get("notify", "") or "bot ask" in s["command"] for s in steps))
 
     def test_control_thread_absent(self):
         control = self.recover()["controlThread"]
