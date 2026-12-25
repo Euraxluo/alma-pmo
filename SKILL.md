@@ -51,7 +51,7 @@ ROOT=~/AlmaProjects/<短名>
 "$PM" --path "$ROOT" status
 ~~~
 
-下列命令都接在同一个入口的 `--path` 后。单仓通常 `--repos app`；`alias=/abs/path` 可把用户已有的仓库/worktree 登记进项目（根检出允许有未提交改动，但 `--scope` 不得与之重叠，集成走该仓当前分支的 ff-only）。新建项目由 @pmo 自行 init；开发前固定接口、端口、需求、可修改相对文件和验收方法。由 Coding Agent 写产品代码，不让用户手动建项目。独立任务可分别 `start --mode parallel`；不要重复派发。
+下列命令都接在同一个入口的 `--path` 后。单仓通常 `--repos app`；`alias=/abs/path` 可把用户已有的仓库/worktree 登记进项目（根检出允许有未提交改动，但 `--scope` 不得与之重叠——**含被 .gitignore 忽略的本地文件**，否则 ff 会静默覆盖且无法找回；执行者对 ignored 路径 `git add -f` 会在冻结时被拒。集成走该仓当前分支的 ff-only。用户在根检出上自行 commit 会让锚点过期，`status` 会提示，用 `rebase --run` 重锚。PMO 仅支持大小写不敏感文件系统或大小写一致的仓库；任务树与根检出须在同一文件系统。）。新建项目由 @pmo 自行 init；开发前固定接口、端口、需求、可修改相对文件和验收方法。由 Coding Agent 写产品代码，不让用户手动建项目。独立任务可分别 `start --mode parallel`；不要重复派发。
 
 ~~~text
 start --task F001.T01 --repo api --title "后端" --brief "业务、契约、自测、实测证据" --scope server.py --scope tests --mode parallel --gate http

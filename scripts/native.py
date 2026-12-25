@@ -17,19 +17,19 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def command(*args, cwd=None):
+def command(*args, cwd=None, raw=False):
     result = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=90)
     if result.returncode:
         raise ValueError((result.stderr or result.stdout or "command failed").strip()[:500])
-    return result.stdout.strip()
+    return result.stdout if raw else result.stdout.strip()
 
 
 def alma(*args):
     return command(str(Path.home() / ".local/bin/alma"), *args)
 
 
-def git(path, *args):
-    return command("git", "--no-optional-locks", "-C", str(path), *args)
+def git(path, *args, raw=False):
+    return command("git", "--no-optional-locks", "-C", str(path), *args, raw=raw)
 
 
 def get(endpoint):

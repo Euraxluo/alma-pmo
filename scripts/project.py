@@ -253,13 +253,9 @@ def verify_roots(data, integrating=None):
                 alias + " 根检出有未提交修改或集成基线已变化，需重验")
 
 
-def dirty_paths(repo):
-    """根检出未提交改动的路径集合（含 untracked 展开到文件），用于 scope 重叠检查。
-    不能走 native.command()：它会 strip()，吃掉首行 ` M path` 的行首空格导致错位。"""
-    result = subprocess.run(["git", "--no-optional-locks", "-C", str(repo), "status", "--porcelain", "-z", "-uall"],
-                            capture_output=True, text=True, timeout=90)
-    require(result.returncode == 0, "git status 失败: " + (result.stderr or "").strip()[:200])
-    entries = result.stdout.split("\0")
+def _porcelain_paths(out):
+    """解析 `git status --porcelain -z` 输出为路径集合。调用方必须用 raw=True，strip 会吃掉首行状态列。"""
+    entries = out.split("\0")
     paths, i = set(), 0
     while i < len(entries):
         entry = entries[i]
@@ -275,13 +271,28 @@ def dirty_paths(repo):
     return paths
 
 
+def dirty_paths(repo):
+    """根检出未提交改动（tracked+untracked，展开到文件）。"""
+    return _porcelain_paths(git(repo, "status", "--porcelain", "-z", "-uall", raw=True))
+
+
+def ignored_paths(repo):
+    """根检出被 .gitignore 匹配、实际存在于磁盘的文件。git 视为可丢弃，但对用户是工作成果，ff 会静默覆盖。"""
+    out = git(repo, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", raw=True)
+    return {p for p in out.split("\0") if p}
+
+
+def _hits(paths, scope):
+    return sorted(path for path in paths
+                  if any(path == prefix or path.startswith(prefix + "/") for prefix in scope))
+
+
 def check_scope_dirty(data, alias, scope):
+    """scope 与根检出未提交改动（含 ignored）重叠的路径。scope 为空跳过。"""
     if not scope:
         return []
     repo = repo_path(Path(data["root"]), data, alias)
-    overlap = sorted(path for path in dirty_paths(repo)
-                     if any(path == prefix or path.startswith(prefix + "/") for prefix in scope))
-    return overlap
+    return _hits(dirty_paths(repo) | ignored_paths(repo), scope)
 
 
 def check_scope(run, head):
@@ -291,9 +302,14 @@ def check_scope(run, head):
         require(head == run["base"], "只读执行产生了提交")
         return
     paths = git(tree, "diff", "--no-renames", "--name-only", "-z", run["integrationBase"], head).split("\0")
-    for path in filter(None, paths):
+    changed = list(filter(None, paths))
+    for path in changed:
         require(any(prefix == "." or path == prefix or path.startswith(prefix + "/") for prefix in run["scope"]),
                 "变更范围越界: " + path)
+    # 第二道闸：执行者 `git add -f` 可把 ignored 路径带进提交，ff 会静默覆盖根检出同名文件且 git 无法找回。
+    # 用根检出的实际 ignored 文件集合比对（任务树里该文件可能不存在，check-ignore 查不出）。
+    clash = _hits(ignored_paths(run["repo"]), changed)
+    require(not clash, "变更触及根检出被忽略的本地文件，ff 会静默覆盖且无法找回: " + ", ".join(clash[:5]))
 
 
 def check_team_trees(data, run):
@@ -394,8 +410,11 @@ def reserve(root, data, args, info):
         require(not native.local_squad(data, squad, members).get("activeOp"), "小队已有活动 Operation，禁止重派")
     verify_roots(data)
     repo = repo_path(root, data, key)
-    overlap = check_scope_dirty(data, key, scope)
-    require(not overlap, "--scope 与根检出未提交改动重叠，请缩小范围或先提交/暂存: " + ", ".join(overlap[:5]))
+    if not parent:
+        # 只在首次派工时查；continue/rework/review 不查（它们不碰根检出，留给 finish --integrate 重查）
+        overlap = check_scope_dirty(data, key, scope)
+        require(not overlap, "--scope 与根检出未提交改动重叠，请缩小范围或先提交/暂存"
+                "（如需 PMO 接手未提交改动，请先 commit 后用 rebase 重锚）: " + ", ".join(overlap[:5]))
     base = git(repo, "rev-parse", "HEAD")
     integration_base = base
     ident = "R%04d" % (len(data["runs"]) + 1)
@@ -580,7 +599,11 @@ def settle(root, data, run):
         verify_roots(data, run)
         require(git(repo, "rev-parse", "HEAD") in (run["integrationBase"], run["head"]), "集成基线已经变化，需重验")
         if git(repo, "rev-parse", "HEAD") != run["head"]:
-            git(repo, "merge", "--ff-only", run["head"])
+            try:
+                git(repo, "merge", "--ff-only", run["head"])
+            except ValueError as exc:
+                raise ValueError("快进被拒（根检出有 scope 内未提交改动或分叉），pending 已撤回，"
+                                 "可 cancel 或请用户提交后重试 finish: " + str(exc)[:200]) from None
         require(git(repo, "rev-parse", "HEAD") == run["head"], "快进结果与冻结提交不同")
         data["repos"][task["repo"]]["integratedHead"] = run["head"]
         run["integrated"] = True
@@ -690,9 +713,20 @@ def close_run(root, data, args):
             if not integrate:
                 anchor = data["repos"][data["tasks"][run["task"]]["repo"]]["integratedHead"]
                 git(run["repo"], "merge-base", "--is-ancestor", anchor, head)
+            else:
+                # ff 前最后一道：reserve 到 finish 可能隔数小时，用户可能新增了 scope 内的改动
+                overlap = check_scope_dirty(data, data["tasks"][run["task"]]["repo"], run["scope"])
+                require(not overlap, "快进前发现根检出 scope 内有未提交改动，请用户先提交或暂存后重试 finish: "
+                        + ", ".join(overlap[:5]))
     run["pending"] = pending
     save(root, data)
-    return settle(root, data, run)
+    try:
+        return settle(root, data, run)
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError):
+        # settle 任何失败都撤回 pending，否则 finish 重试会卡在「与未结算操作冲突」、cancel 也被拒
+        run.pop("pending", None)
+        save(root, data)
+        raise
 
 
 def repair_card(root, data, args):
@@ -739,6 +773,20 @@ def inspect_project(root, data, info, args):
     registered = {run.get("cardId") for run in data["runs"]}
     for ident in cards.keys() - registered:
         errors.append([ident, "未登记卡片，需按范围对账"])
+    # 外部仓 drift 提示：用户在根检出上自己 commit 后 HEAD≠锚点，所有 start/finish 会被 verify_roots 拒绝
+    for alias, record in data["repos"].items():
+        if not record.get("external"):
+            continue
+        try:
+            repo = repo_path(Path(data["root"]), data, alias)
+            head, branch = git(repo, "rev-parse", "HEAD"), git(repo, "branch", "--show-current")
+            if head != record["integratedHead"]:
+                errors.append([alias, "集成分支已推进（锚点 " + record["integratedHead"][:9] + " → 当前 " + head[:9]
+                               + "），需 rebase --run 重锚后才能继续派工或集成"])
+            if branch != record.get("branch"):
+                errors.append([alias, "根检出已切到其他分支（" + str(branch) + "），与登记的 " + str(record.get("branch")) + " 不符"])
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            errors.append([alias, "外部仓无法读取: " + str(exc)[:120]])
     for run in selected:
         try:
             recycled = not run.get("reviewOf") and data["tasks"][run["task"]]["current"] != run["id"]
