@@ -53,7 +53,7 @@ class InitCase(unittest.TestCase):
         self.root = base / "proj"
         self.repo = base / "proj-skill"
         self.args = mock.Mock(repos="skill")
-        self.args.name = "x"
+        self.args.name = "x 项目"
         self.stack = contextlib.ExitStack()
         self.addCleanup(self.stack.close)
         self.stack.enter_context(mock.patch.object(project, "locked", lambda root: contextlib.nullcontext()))
@@ -80,10 +80,10 @@ class InitCase(unittest.TestCase):
         (self.repo / ".git").mkdir(parents=True)
         index = self.root / ".alma/project-runtime.json"
         index.write_text(json.dumps(dict(
-            schema=project.SCHEMA, name="x", root=str(self.root), projectId="ws_old", boardId="b_old",
+            schema=project.SCHEMA, name="x 项目", root=str(self.root), projectId="ws_old", boardId="b_old",
             repos={"skill": {"dir": "proj-skill", "path": str(self.repo), "external": True}}, runs=[], tasks={})))
-        proj = {"id": "ws_old", "name": "x", "path": str(self.root)}
-        brd = {"id": "b_old", "name": "x", "cwd": str(self.root), "parallel": 0}
+        proj = {"id": "ws_old", "name": "x 项目", "path": str(self.root)}
+        brd = {"id": "b_old", "name": "x 项目", "cwd": str(self.root), "parallel": 0}
 
         def get(endpoint):
             if endpoint == "workspaces":

@@ -54,9 +54,13 @@ ROOT=~/AlmaProjects/<短名>
 下列命令都接在同一个入口的 `--path` 后。单仓通常 `--repos app`；`alias=/abs/path` 可把用户已有的仓库/worktree 登记进项目（根检出允许有未提交改动，但 `--scope` 不得与之重叠——**含被 .gitignore 忽略的本地文件**，否则 ff 会静默覆盖且无法找回；执行者对 ignored 路径 `git add -f` 会在冻结时被拒。集成走该仓当前分支的 ff-only。用户在根检出上自行 commit 会让锚点过期，`status` 会提示，用 `rebase --run` 重锚。PMO 仅支持大小写不敏感文件系统或大小写一致的仓库；任务树与根检出须在同一文件系统。）。新建项目由 @pmo 自行 init；开发前固定接口、端口、需求、可修改相对文件和验收方法。由 Coding Agent 写产品代码，不让用户手动建项目。独立任务可分别 `start --mode parallel`；不要重复派发。
 
 ~~~text
-start --task F001.T01 --repo api --title "后端" --brief "业务、契约、自测、实测证据" --scope server.py --scope tests --mode parallel --gate http
-start --task F001.T02 --repo web --title "页面" --brief "接口、交互、关键状态与证据" --scope index.html --mode parallel --gate browser
-start --task F002.T01 --repo app --kind test --title "只读检查" --brief "命令和结论"
+card --task F001.T01 --repo api --title "订单接口 · Order API" --brief "原始需求（可含「验收」段）" --scope server.py --scope tests --gate http
+start --task F001.T01 --repo api --title "订单接口 · Order API" --brief "业务、契约、自测、实测证据" --scope server.py --scope tests --mode parallel --gate http
+start --task F001.T02 --repo web --title "订单页面 · Order Page" --brief "接口、交互、关键状态与证据" --scope index.html --mode parallel --gate browser
+start --task F002.T01 --repo app --kind test --title "只读检查 · Read-only Check" --brief "命令和结论"
+~~~
+
+- `card`（别名 `intake`）只建 To do 卡并登记任务，卡体写入「原始需求 / 验收 / 仓库 / 范围 / 验收证据」5 节，`## Run` 留空；之后用同一 `--task/--repo/--title` `start` 即复用该卡，派工后 Run 追加进 `## Run`。直接 `start` 的卡由同一函数生成完整 6 节。
 status [--task F001.T01 | --run R0001]
 sync --run R0001
 sync --run R0001 --reopen
@@ -72,9 +76,18 @@ rebase --run R0001   # 外部仓：用户在根检出自行提交后重锚（前
 cancel --run R0006 --reason "用户取消原因"
 ~~~
 
+- **卡体分节契约**（`card` 建卡与 `start` 派工共用同一生成函数，顺序固定）：`## 原始需求` / `## 验收` / `## 仓库` / `## 范围` / `## 验收证据`（写 `gate=` 类型）/ `## Run`。`card` 建卡时写前 5 节，`## Run` 留待派工；`start` 派工成功后把 Run ID、分支、工作树、会话追加进 `## Run`（已含该 Run ID 则不重复），intake 卡另追加 `## 派工说明`，原始需求保持建卡原文。派工消息头部由同一函数生成，硬边界、工作树/基线和回执格式在其后。
 - 不预设 Run ID，始终取返回值。写入必须按实际范围给 `--scope` 相对文件或目录，可重复；整仓明确授权才用 `.`。
 - `--gate` 只声明独立评审必须提交的验收证据类型，不代表 PMO 执行探针：`git`=代码/提交；`http`=真实接口响应；`browser`=真实页面交互。`--kind docs` 或非服务工作用 `git`；API 用 `http`；页面用 `browser`。不能为省事减弱验收。
 - 每卡自动要求最终回执：首行 `PMO Rxxxx PASS|FAIL <完整HEAD>`，次行起列实际命令、结果、变更范围和缺口。`--evidence` 是 PMO 补充说明，不能代替真实回执。验收前不要归档。
+
+## 先建卡，再准备环境
+
+- 任何需求进入 PMO 的第一步是**在项目主看板建交付卡**（To do），把原始需求、验收标准、已知仓库/位置写进卡；workspace、worktree、Run 都是后续步骤，不能让环境准备阻塞需求可见性。看板 0 卡而 PMO 在做 worktree，属于顺序错误。
+- 卡是恢复锚点：PMO 会话丢失、机器重启或 Agent 中断时，`project-runtime.json` + 看板卡仍在。重新打开 PMO 会话先 `status`，再对原卡 `sync`，不要重复建卡/重复派工；卡还没建就先建卡。
+- 看板名和卡片标题统一用「中文 + 英文」（例如「卡片回调中继加固 · Card Relay Hardening」），便于用户在中英文环境里都能认出。
+- **命名规则（脚本硬校验，不满足即拒绝）**：`init --name`、`card --title`、`start --title` 必须同时含中文字符和英文字母，纯中文、纯英文或只有数字都会被拒，报错形如 `--title 无效：名称须同时含中文和英文字母，形如「中文 · English」`。推荐写法「中文 · English」，例如 `--title "看板命名模板 · Card Naming"`；`[F001.T01]` 任务前缀由脚本自动加。`card` 建卡后用 `start` 复用时，`--title` 须与建卡时完全一致（已有校验，不变）。
+- PMO 会话是控制线程，不一定显示为看板卡；看板显示的是交付卡。用户找不到 PMO 会话时，用 `alma thread search` 按标题找，卡在项目看板上。
 
 ## 验收证据契约
 

@@ -94,7 +94,7 @@ class ScopeCopyCase(unittest.TestCase):
         self.git(self.repo, "commit", "-q", "-m", message)
 
     def start(self, *extra, scope=("SKILL.md", "scripts")):
-        argv = ["start", "--task", "F001.T01", "--repo", "skill", "--title", "标题", "--brief", "开发"]
+        argv = ["start", "--task", "F001.T01", "--repo", "skill", "--title", "标题 Title", "--brief", "开发"]
         for item in scope:
             argv += ["--scope", item]
         return self.run_main(argv + list(extra))

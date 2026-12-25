@@ -72,7 +72,7 @@ class LeaseCase(unittest.TestCase):
         self.calls.append(args)
         if args[:2] == ("board", "add"):
             self.cards.append(dict(id="c_%d" % (len(self.cards) + 1), boardId=BOARD, title=args[3], column="todo",
-                                   cwd=str(self.repo), workspace=None, chat=None, body="b", history=[]))
+                                   cwd=str(self.repo), workspace=None, chat=None, body=args[args.index("--body") + 1] if "--body" in args else "b", history=[]))
             return self.cards[-1]["id"]
         raise AssertionError("unexpected alma " + " ".join(args[:3]))
 
@@ -152,7 +152,7 @@ class LeaseCase(unittest.TestCase):
 
     def test_assign_failure_does_not_block_write_and_status_reports_it(self):
         self.patch_assign_failure()
-        report = self.run_main(["card", "--task", "F001.T01", "--repo", "skill", "--title", "t", "--brief", "b"])
+        report = self.run_main(["card", "--task", "F001.T01", "--repo", "skill", "--title", "t 中", "--brief", "b"])
         self.assertEqual(report["card"], "c_1", "assign 失败不得阻塞写命令")
         self.assertIn("F001.T01", self.read()["tasks"])
         stored = self.read()
@@ -195,10 +195,10 @@ class LeaseCase(unittest.TestCase):
         self.assertEqual((view["resumeCommand"], view["activeRuns"], view["controlThreadState"]), (None, [], None))
 
     def test_status_active_runs_lists_open_runs(self):
-        self.run_main(["card", "--task", "F001.T01", "--repo", "skill", "--title", "t", "--brief", "b"])
+        self.run_main(["card", "--task", "F001.T01", "--repo", "skill", "--title", "t 中", "--brief", "b"])
         run = dict(id="R0001", task="F001.T01", kind="implement", executor="direct", state="running", stage="attached",
                    writer=True, agent=None, cardId="c_1", paneId="p1", worktree=str(self.root / ".worktrees/skill/tR0001"),
-                   treeId="tR0001", workspaceId=None, workspaceFolder=str(self.repo), title="[F001.T01] t", action="start",
+                   treeId="tR0001", workspaceId=None, workspaceFolder=str(self.repo), title="[F001.T01] t 中", action="start",
                    brief="b", mode="single", scope=[], gate="git", session={},
                    repo=str(self.repo), branch="task/R0001", base=REPO_HEAD, integrationBase=REPO_HEAD, started="2026-01-01T00:00:00Z",
                    executionContext={})
@@ -280,9 +280,9 @@ class LeaseCase(unittest.TestCase):
 
     # ---- main() 调用点 ----
     WRITE_ARGV = [
-        ["card", "--task", "F001.T01", "--repo", "skill", "--title", "t", "--brief", "b"],
-        ["intake", "--task", "F001.T01", "--repo", "skill", "--title", "t", "--brief", "b"],
-        ["start", "--task", "F001.T01", "--repo", "skill", "--title", "t", "--brief", "b", "--scope", "scripts"],
+        ["card", "--task", "F001.T01", "--repo", "skill", "--title", "t 中", "--brief", "b"],
+        ["intake", "--task", "F001.T01", "--repo", "skill", "--title", "t 中", "--brief", "b"],
+        ["start", "--task", "F001.T01", "--repo", "skill", "--title", "t 中", "--brief", "b", "--scope", "scripts"],
         ["sync"],
         ["sync", "--run", "R0001"],
         ["sync", "--run", "R0001", "--team", "sw_1"],
@@ -321,7 +321,7 @@ class LeaseCase(unittest.TestCase):
         self.acquire()
         self.age(5)
         with mock.patch.dict(os.environ, {"ALMA_THREAD_ID": "t_other"}):
-            report = self.run_main(["card", "--task", "F001.T01", "--repo", "skill", "--title", "t", "--brief", "b"])
+            report = self.run_main(["card", "--task", "F001.T01", "--repo", "skill", "--title", "t 中", "--brief", "b"])
         control = self.read()["controlThread"]
         self.assertEqual(control["threadId"], "t_other")
         self.assertEqual(report["card"], "c_1")
@@ -350,7 +350,7 @@ class LeaseCase(unittest.TestCase):
         self.assertEqual(holder["threadId"], "t_owner")
 
     def test_owner_can_write_and_lease_is_persisted(self):
-        self.run_main(["card", "--task", "F001.T01", "--repo", "skill", "--title", "t", "--brief", "b"])
+        self.run_main(["card", "--task", "F001.T01", "--repo", "skill", "--title", "t 中", "--brief", "b"])
         control = self.read()["controlThread"]
         self.assertEqual(control["threadId"], "t_owner")
         self.assertEqual(set(control), {"threadId", "acquiredAt", "leaseUntil", "updatedAt"})

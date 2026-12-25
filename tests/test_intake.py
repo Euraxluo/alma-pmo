@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -152,7 +153,7 @@ class IntakeCase(unittest.TestCase):
 
     # (a) card 建卡并写索引
     def test_card_creates_card_and_index(self):
-        report = self.run_main(["card", "--task", "F001.T01", "--repo", "skill", "--title", "先建卡",
+        report = self.run_main(["card", "--task", "F001.T01", "--repo", "skill", "--title", "先建卡 Card",
                                 "--brief", "原始需求\n验收\n- 建卡\n- 写索引", "--scope", "scripts"])
         data = self.read()
         task = data["tasks"]["F001.T01"]
@@ -166,22 +167,23 @@ class IntakeCase(unittest.TestCase):
         add = [c for c in self.board.calls if c[:2] == ("board", "add")]
         self.assertEqual(len(add), 1)
         self.assertNotIn("--workspace", add[0])
-        self.assertEqual(add[0][3], "[F001.T01] 先建卡")
+        self.assertEqual(add[0][3], "[F001.T01] 先建卡 Card")
         body = add[0][add[0].index("--body") + 1]
-        for section in ("## 原始需求", "## 验收", "## 仓库", "## 范围", "## 验收证据类型"):
+        for section in ("## 原始需求", "## 验收", "## 仓库", "## 范围", "## 验收证据"):
             self.assertIn(section, body)
+        self.assertNotIn("R0001", body)
         self.assertNotIn("--workspace", add[0])
         self.assertFalse((self.root / ".worktrees").exists())
 
     def test_card_alias_intake_and_accept_override(self):
-        report = self.run_main(["intake", "--task", "F001.T02", "--repo", "skill", "--title", "别名",
+        report = self.run_main(["intake", "--task", "F001.T02", "--repo", "skill", "--title", "别名 Alias",
                                 "--brief", "无验收段", "--accept", "显式验收", "--gate", "http"])
         self.assertEqual(report["card"], "c_1")
         intake = self.read()["tasks"]["F001.T02"]["intake"]
         self.assertEqual((intake["accept"], intake["gate"]), ("显式验收", "http"))
 
     def test_status_lists_intake_without_run(self):
-        self.run_main(["card", "--task", "F001.T01", "--repo", "skill", "--title", "先建卡", "--brief", "需求"])
+        self.run_main(["card", "--task", "F001.T01", "--repo", "skill", "--title", "先建卡 Card", "--brief", "需求"])
         self.mock("project.native.require_pmo", lambda: (_ for _ in ()).throw(AssertionError("status must not require pmo")))
         report = self.run_main(["status"])
         self.assertEqual(report["tasks"], 1)
@@ -191,30 +193,30 @@ class IntakeCase(unittest.TestCase):
 
     # (b) 同 task 重复 card 幂等拒绝
     def test_duplicate_card_rejected_without_new_card(self):
-        self.run_main(["card", "--task", "F001.T01", "--repo", "skill", "--title", "先建卡", "--brief", "需求"])
+        self.run_main(["card", "--task", "F001.T01", "--repo", "skill", "--title", "先建卡 Card", "--brief", "需求"])
         with self.assertRaises(ValueError):
-            self.run_main(["card", "--task", "F001.T01", "--repo", "skill", "--title", "先建卡", "--brief", "需求"])
+            self.run_main(["card", "--task", "F001.T01", "--repo", "skill", "--title", "先建卡 Card", "--brief", "需求"])
         self.assertEqual(len([c for c in self.board.calls if c[:2] == ("board", "add")]), 1)
         self.assertEqual(len(self.board.cards), 1)
         self.assertIn("F001.T01", self.read()["tasks"])
 
     def test_card_rejects_board_card_with_same_prefix_even_if_index_lost(self):
-        self.board.cards.append(card_item("c_x", "[F001.T01] 手工卡"))
+        self.board.cards.append(card_item("c_x", "[F001.T01] 手工卡 Manual"))
         with self.assertRaises(ValueError):
-            self.run_main(["card", "--task", "F001.T01", "--repo", "skill", "--title", "先建卡", "--brief", "需求"])
+            self.run_main(["card", "--task", "F001.T01", "--repo", "skill", "--title", "先建卡 Card", "--brief", "需求"])
         self.assertEqual(self.board.calls, [])
 
     def test_card_rejects_bad_task_and_repo(self):
-        for argv in (["card", "--task", "bad", "--repo", "skill", "--title", "t", "--brief", "b"],
-                     ["card", "--task", "F001.T01", "--repo", "nope", "--title", "t", "--brief", "b"]):
+        for argv in (["card", "--task", "bad", "--repo", "skill", "--title", "t 中", "--brief", "b"],
+                     ["card", "--task", "F001.T01", "--repo", "nope", "--title", "t 中", "--brief", "b"]):
             with self.subTest(argv=argv), self.assertRaises(ValueError):
                 self.run_main(argv)
         self.assertEqual(self.board.calls, [])
 
     # (d) --card 登记已有卡
     def test_register_existing_card(self):
-        self.board.cards.append(card_item("c_hand", "[F001.T01] 先建卡"))
-        report = self.run_main(["card", "--task", "F001.T01", "--repo", "skill", "--title", "先建卡",
+        self.board.cards.append(card_item("c_hand", "[F001.T01] 先建卡 Card"))
+        report = self.run_main(["card", "--task", "F001.T01", "--repo", "skill", "--title", "先建卡 Card",
                                 "--brief", "需求", "--card", "c_hand"])
         self.assertEqual(report["card"], "c_hand")
         self.assertTrue(report["registered"])
@@ -222,18 +224,18 @@ class IntakeCase(unittest.TestCase):
         self.assertEqual(self.board.calls, [])
 
     def test_register_existing_card_must_be_todo_on_this_board(self):
-        self.board.cards.append(card_item("c_doing", "[F001.T01] 先建卡", column="doing"))
+        self.board.cards.append(card_item("c_doing", "[F001.T01] 先建卡 Card", column="doing"))
         with self.assertRaises(ValueError):
-            self.run_main(["card", "--task", "F001.T01", "--repo", "skill", "--title", "先建卡", "--brief", "b", "--card", "c_doing"])
+            self.run_main(["card", "--task", "F001.T01", "--repo", "skill", "--title", "先建卡 Card", "--brief", "b", "--card", "c_doing"])
         self.board.cards.append(card_item("c_other", "[F001.T02] 他板", board="b_other"))
         with self.assertRaises(ValueError):
-            self.run_main(["card", "--task", "F001.T02", "--repo", "skill", "--title", "他板", "--brief", "b", "--card", "c_other"])
+            self.run_main(["card", "--task", "F001.T02", "--repo", "skill", "--title", "他板 Other", "--brief", "b", "--card", "c_other"])
         self.assertNotIn("F001.T01", self.read()["tasks"])
 
     # (c) card 后 start 复用 cardId，不建第二张卡
     def test_start_after_card_reuses_card(self):
-        self.run_main(["card", "--task", "F001.T01", "--repo", "skill", "--title", "先建卡", "--brief", "需求"])
-        report = self.run_main(["start", "--task", "F001.T01", "--repo", "skill", "--title", "先建卡",
+        self.run_main(["card", "--task", "F001.T01", "--repo", "skill", "--title", "先建卡 Card", "--brief", "需求"])
+        report = self.run_main(["start", "--task", "F001.T01", "--repo", "skill", "--title", "先建卡 Card",
                                 "--brief", "派工说明A", "--scope", "scripts"])
         self.assertEqual((report["run"]["id"], report["run"]["cardId"]), ("R0001", "c_1"))
         data = self.read()
@@ -252,30 +254,148 @@ class IntakeCase(unittest.TestCase):
         self.assertEqual(edit[edit.index("--workspace") + 1], "hc:1")
         self.assertEqual(edit[edit.index("--cwd") + 1], run["worktree"])
         self.assertIn("## 派工说明\n派工说明A", edit[edit.index("--body") + 1])
+        # 派工后 Run 登记进卡体「## Run」节（board edit --body），且 intake 原始需求保留
+        body = next(c for c in self.board.cards if c["id"] == "c_1")["body"]
+        self.assertIn("## Run\n- R0001 start · 分支 task/F001.T01/R0001", body)
+        self.assertIn("## 原始需求\n需求\n", body)
+        self.assertIn("## 派工说明\n派工说明A", body)
+        self.assertIn("硬边界（优先于本卡任务说明）", body)
+        self.assertIn("PMO R0001 PASS <git rev-parse HEAD 的完整值>", body)
         self.assertEqual(task["intake"]["dispatchBrief"], "派工说明A")
         self.assertEqual([c for c in self.board.calls if c[:2] == ("board", "run")][0][2], "c_1")
 
     def test_start_after_card_conflicting_title_rejected(self):
-        self.run_main(["card", "--task", "F001.T01", "--repo", "skill", "--title", "先建卡", "--brief", "需求"])
+        self.run_main(["card", "--task", "F001.T01", "--repo", "skill", "--title", "先建卡 Card", "--brief", "需求"])
         with self.assertRaises(ValueError):
-            self.run_main(["start", "--task", "F001.T01", "--repo", "skill", "--title", "别的标题", "--brief", "x", "--scope", "scripts"])
+            self.run_main(["start", "--task", "F001.T01", "--repo", "skill", "--title", "别的标题 Other", "--brief", "x", "--scope", "scripts"])
         self.assertEqual(self.read()["runs"], [])
 
     def test_start_twice_after_card_is_idempotent(self):
-        self.run_main(["card", "--task", "F001.T01", "--repo", "skill", "--title", "先建卡", "--brief", "需求"])
-        self.run_main(["start", "--task", "F001.T01", "--repo", "skill", "--title", "先建卡", "--brief", "B", "--scope", "scripts"])
-        report = self.run_main(["start", "--task", "F001.T01", "--repo", "skill", "--title", "先建卡", "--brief", "B", "--scope", "scripts"])
+        self.run_main(["card", "--task", "F001.T01", "--repo", "skill", "--title", "先建卡 Card", "--brief", "需求"])
+        self.run_main(["start", "--task", "F001.T01", "--repo", "skill", "--title", "先建卡 Card", "--brief", "B", "--scope", "scripts"])
+        report = self.run_main(["start", "--task", "F001.T01", "--repo", "skill", "--title", "先建卡 Card", "--brief", "B", "--scope", "scripts"])
         self.assertEqual(report, dict(existingRun="R0001", state="running", card="c_1"))
         self.assertEqual(len(self.read()["runs"]), 1)
         self.assertEqual(len([c for c in self.board.calls if c[:2] == ("board", "add")]), 1)
 
     def test_plain_start_still_creates_its_own_card(self):
-        report = self.run_main(["start", "--task", "F001.T01", "--repo", "skill", "--title", "直接派工", "--brief", "x", "--scope", "scripts"])
+        report = self.run_main(["start", "--task", "F001.T01", "--repo", "skill", "--title", "直接派工 Direct", "--brief", "x", "--scope", "scripts"])
         adds = [c for c in self.board.calls if c[:2] == ("board", "add")]
         self.assertEqual(len(adds), 1)
         self.assertIn("--workspace", adds[0])
         self.assertEqual(report["run"]["id"], "R0001")
         self.assertNotIn("intakeCard", self.read()["runs"][0])
+
+class TitleRuleCase(IntakeCase):
+    """命名模板：--title / --name 必须同时含中文与英文字母。"""
+
+    MIX = "中文 · English"
+
+    def test_card_rejects_pure_cjk_and_pure_ascii(self):
+        for bad in ("纯中文标题", "Pure English Title", "中文 123", "-"):
+            with self.subTest(title=bad), self.assertRaisesRegex(ValueError, "中文 · English"):
+                self.run_main(["card", "--task", "F001.T01", "--repo", "skill", "--title", bad, "--brief", "需求"])
+        self.assertEqual(self.board.calls, [])
+        self.assertEqual(self.read()["tasks"], {})
+
+    def test_start_rejects_pure_cjk_and_pure_ascii(self):
+        for bad in ("纯中文标题", "Pure English"):
+            with self.subTest(title=bad), self.assertRaisesRegex(ValueError, "--title 无效"):
+                self.run_main(["start", "--task", "F001.T01", "--repo", "skill", "--title", bad, "--brief", "x", "--scope", "scripts"])
+        self.assertEqual(self.read()["runs"], [])
+
+    def test_mixed_title_accepted_and_trimmed(self):
+        self.assertEqual(project.valid_title("  " + self.MIX + " "), self.MIX)
+        for good in ("先建卡 Card", "Card 先建卡", "API 接口", "日本語タイトル Title"):
+            with self.subTest(title=good):
+                self.assertEqual(project.valid_title(good), good)
+
+    def test_intake_reuse_title_must_match(self):
+        self.run_main(["card", "--task", "F001.T01", "--repo", "skill", "--title", "先建卡 Card", "--brief", "需求"])
+        with self.assertRaisesRegex(ValueError, "须与建卡时一致"):
+            self.run_main(["start", "--task", "F001.T01", "--repo", "skill", "--title", "别的标题 Other", "--brief", "x", "--scope", "scripts"])
+        self.assertEqual(self.read()["runs"], [])
+
+    def test_init_name_requires_mixed(self):
+        for bad in ("纯中文项目", "pure-english"):
+            with self.subTest(name=bad), self.assertRaisesRegex(ValueError, "--name 无效.*中文 · English"):
+                project.initialize(self.root, mock.Mock(name=bad, repos="skill"))
+        self.assertEqual(project.valid_title("项目x Project", "--name"), "项目x Project")
+
+
+class CardBodyCase(unittest.TestCase):
+    def run_of(self, ident="R0001", pane=None):
+        return dict(id=ident, cardId="c_1", action="start", branch="task/F001.T01/" + ident, worktree="/w/" + ident, paneId=pane)
+
+    def test_sections_in_contract_order(self):
+        body = project.card_body("F001.T01", "先建卡 Card", "需求", "验收", "/repo", ["a.py", "b/"], "http")
+        self.assertEqual(re.findall(r"(?m)^## .+$", body), project.CARD_SECTIONS)
+        self.assertTrue(body.startswith("[F001.T01] 先建卡 Card\n"))
+        self.assertTrue(project.card_body("F001.T01", "[F001.T01] 先建卡 Card", "需求", "", "/repo", [], "git")
+                        .startswith("[F001.T01] 先建卡 Card\n"))  # 已带前缀的 run["title"] 不重复加
+        for text in ("需求", "验收", "/repo", "- a.py\n- b/", "gate=http", "派工后登记"):
+            self.assertIn(text, body)
+        self.assertNotIn("验收证据类型", body)
+
+    def test_worker_message_reuses_card_body(self):
+        data = dict(name="proj", tasks={"F001.T01": dict(intake=dict(brief="原始需求", accept="- 建卡"))})
+        run = dict(id="R0001", task="F001.T01", title="[F001.T01] 先建卡 Card", brief="派工说明A", repo="/repo",
+                   scope=["scripts"], gate="http", writer=True, executor="direct", members=[], worktree="/w/R0001",
+                   branch="task/F001.T01/R0001", base="b" * 40, copiedPaths=None)
+        run["executor"] = "direct"
+        message = project.worker_message(data, run)
+        self.assertTrue(message.startswith("硬边界（优先于本卡任务说明）：不得修改、删除、移动"))
+        self.assertIn("仅改指定树中的 scripts，本地提交到任务分支，禁止推送。", message)
+        self.assertIn("## 原始需求\n原始需求", message)   # intake 原文，不是派工 brief
+        self.assertIn("## 验收\n- 建卡", message)
+        self.assertIn("## 范围\n- scripts", message)
+        self.assertIn("## 验收证据\ngate=http", message)
+        self.assertIn("## Run\n- R0001 start", message)
+        self.assertEqual(re.findall(r"(?m)^## .+$", message), project.CARD_SECTIONS)
+        self.assertIn("PMO R0001 PASS <git rev-parse HEAD 的完整值>", message)
+        self.assertIn("EVIDENCE: 开头并用 | 分隔：gate=http", message)
+        self.assertIn("工作树 /w/R0001 分支 task/F001.T01/R0001 基线 " + "b" * 40, message)
+        run["executor"] = "direct"
+        self.assertNotIn("你是本次 Swarm 唯一协调者", message)
+        run.update(executor="swarm", members=["author", "scout"])
+        self.assertIn("你是本次 Swarm 唯一协调者", project.worker_message(data, run))
+        data["tasks"] = {}
+        self.assertIn("## 原始需求\n派工说明A", project.worker_message(data, run))  # 非 intake：brief 即原始需求
+
+    def test_append_run_idempotent_and_ordered(self):
+        body = project.card_body("F001.T01", "先建卡 Card", "需求", "", "/repo", [], "git")
+        once = project.append_run(body, self.run_of())
+        self.assertEqual(once.count("- R0001 start"), 1)
+        self.assertNotIn("派工后登记", once)
+        self.assertEqual(once, body.replace("## Run\n派工后登记（start 后追加 Run ID）", "## Run\n- R0001 start · 分支 task/F001.T01/R0001 · 工作树 /w/R0001"))
+        self.assertEqual(project.append_run(once, self.run_of()), once)          # 幂等
+        twice = project.append_run(once, self.run_of("R0002"))
+        self.assertEqual([line for line in twice.splitlines() if line.startswith("- R")],
+                         ["- R0001 start · 分支 task/F001.T01/R0001 · 工作树 /w/R0001",
+                          "- R0002 start · 分支 task/F001.T01/R0002 · 工作树 /w/R0002"])
+        self.assertEqual(twice.count("## Run"), 1)
+        self.assertTrue(twice.rstrip().endswith("/w/R0002"))
+        self.assertEqual(project.append_run(twice, self.run_of("R0001", pane="hc:9")), twice)  # 只看 Run ID，不看 Pane
+
+    def test_append_run_adds_section_when_missing(self):
+        for body in ("", "手工卡体\n无分节"):
+            out = project.append_run(body, self.run_of())
+            self.assertTrue(out.endswith("## Run\n- R0001 start · 分支 task/F001.T01/R0001 · 工作树 /w/R0001"), out)
+            self.assertEqual(project.append_run(out, self.run_of()), out)
+
+    def test_record_run_edits_once(self):
+        body = project.card_body("F001.T01", "先建卡 Card", "需求", "", "/repo", [], "git")
+        run = self.run_of(pane="hc:t1")
+        run["cardId"] = "c_1"
+        with mock.patch.object(project, "get_card", return_value=dict(id="c_1", body=body)), \
+                mock.patch.object(project, "alma") as alma:
+            out = project.record_run({}, run)
+        alma.assert_called_once_with("board", "edit", "c_1", "--body", out)
+        self.assertIn("- R0001 start · 分支 task/F001.T01/R0001 · 工作树 /w/R0001 · 会话 hc:t1", out)
+        with mock.patch.object(project, "get_card", return_value=dict(id="c_1", body=out)), \
+                mock.patch.object(project, "alma") as alma:
+            self.assertEqual(project.record_run({}, run), out)
+        self.assertEqual(alma.call_args_list, [])  # 已含 Run ID：不重复 edit
 
 
 if __name__ == "__main__":

@@ -37,7 +37,7 @@ class ParentHarness(base.IntakeCase):
             agentSessionId="s_" + (run.get("paneId") or "p1"), paneId=run.get("paneId") or "p1", agent=run["agent"])))
 
     def started(self):
-        report = self.run_main(["start", "--task", "F001.T01", "--repo", "skill", "--title", "标题", "--brief", "开发",
+        report = self.run_main(["start", "--task", "F001.T01", "--repo", "skill", "--title", "标题 Title", "--brief", "开发",
                                 "--scope", "scripts"])
         self.assertEqual(report["run"]["id"], "R0001")
         parent = self.read()["runs"][0]

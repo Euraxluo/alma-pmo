@@ -9,6 +9,10 @@ card（intake）——先建卡、不建 worktree、不依赖 Herdr Workspace：
         [--accept "<验收标准>"] [--card <已有原生卡ID>]
     · 在主看板 To do 列建「[task] title」卡并登记到索引；data["runs"] 不变，不建工作树、不启动执行。
     · 验收从 --brief 的「验收」段提取，或用 --accept 给出。
+    · --title 必须同时含中文和英文字母（如「中文 · English」），否则拒绝；init --name 同样校验。
+    · 卡体固定分节：## 原始需求 / ## 验收 / ## 仓库 / ## 范围 / ## 验收证据 / ## Run；建卡写前 5 节，
+      start 派工后把 Run ID 追加进「## Run」（board edit --body，已含该 Run ID 则不重复）。worker_message
+      用同一 card_body 生成派工消息头部。
     · --card：把已经手工建好（如 `alma board add`）且仍在本看板 todo 列的原生卡登记为交付卡，不再新建。
     · 之后 `start` 同一 --task/--repo/--title 即复用该卡：补 --cwd/--workspace/卡体后派工，不建第二张卡；
       brief 以 start 为准并追加到卡体「## 派工说明」。
@@ -213,7 +217,7 @@ def board(data):
 
 def initialize(root, args):
     require(root != Path.home() and root.parent != root, "请指定独立项目目录")
-    require(args.name.strip() and not args.name.startswith("-"), "项目名称无效")
+    valid_title(args.name, "--name")
     repos = parse_repos(args.repos)
     index = root / ".alma/project-runtime.json"
     require(not index.is_symlink(), "项目索引不能是链接")
@@ -296,6 +300,17 @@ def initialize(root, args):
 ACCEPT_HEAD = re.compile(r"(?mi)^\s{0,3}(?:#+\s*|[-*]\s+|\d+[.)]\s+)?(?:\*\*)?验收(?:标准|条件|方式)?(?:\*\*)?\s*[:：]?\s*$")
 
 
+TITLE_HINT = "名称须同时含中文和英文字母，形如「中文 · English」，例如「看板命名模板 · Card Naming」"
+
+
+def valid_title(value, label="--title"):
+    """看板/卡片命名模板：必须同时含 CJK 与 ASCII 字母（本项目硬规则，不满足即拒绝）。"""
+    text = (value or "").strip()
+    require(text and not text.startswith("-") and re.search(r"[\u3400-\u4dbf\u4e00-\u9fff]", text)
+            and re.search(r"[A-Za-z]", text), "%s 无效：%s" % (label, TITLE_HINT))
+    return text
+
+
 def extract_acceptance(brief):
     """从 brief 里提取「验收」段：标题行之后到下一个标题行（# 开头或『XX：』独立行）之前。"""
     lines = brief.splitlines()
@@ -313,15 +328,42 @@ def extract_acceptance(brief):
     return ""
 
 
-def card_body(task, title, brief, accept, repo, scope, gate):
-    """交付主卡的统一卡体；intake 建卡与后续补充共用。"""
+CARD_SECTIONS = ["## 原始需求", "## 验收", "## 仓库", "## 范围", "## 验收证据", "## Run"]
+RUN_SECTION = CARD_SECTIONS[-1]
+
+
+def card_body(task, title, brief, accept, repo, scope, gate, runs=()):
+    """交付主卡的统一卡体（唯一来源）：intake 建卡、派工消息头部、Run 登记共用同一组分节与顺序。"""
+    scope_text = "\n".join("- " + item for item in scope) if scope else "待派工时确定（start --scope）"
+    run_text = "\n".join("- " + line for line in runs) if runs else "派工后登记（start 后追加 Run ID）"
     return "\n".join([
+        title if title.startswith("[") else "[" + task + "] " + title, "",
         "## 原始需求", brief.strip(), "",
         "## 验收", (accept or "待补充验收标准（start 派工前请补全）").strip(), "",
         "## 仓库", repo, "",
-        "## 范围", "\n".join(scope) if scope else "待派工时确定（start --scope）", "",
-        "## 验收证据类型", gate or "git", "",
+        "## 范围", scope_text, "",
+        "## 验收证据", "gate=" + (gate or "git") + "（所需证据类型；http/browser 的回执须含 EVIDENCE 行）", "",
+        RUN_SECTION, run_text,
     ])
+
+
+def run_line(run):
+    """Run 节的一行：Run ID + 动作 + 分支/工作树（+ 会话 Pane）。"""
+    line = run["id"] + " " + run.get("action", "start") + " · 分支 " + run["branch"] + " · 工作树 " + run["worktree"]
+    return line + (" · 会话 " + run["paneId"] if run.get("paneId") else "")
+
+
+def append_run(body, run):
+    """把 Run 追加进卡体「## Run」节；已含该 Run ID 则原样返回（幂等）。缺节时补在末尾。"""
+    body = (body or "").rstrip("\n")
+    head, mark, tail = body.rpartition(RUN_SECTION)
+    if mark and re.search(r"(?<![A-Za-z0-9_])" + re.escape(run["id"]) + r"(?![A-Za-z0-9_])", tail):
+        return body
+    line = "- " + run_line(run)
+    if not mark:
+        return body + ("\n\n" if body else "") + RUN_SECTION + "\n" + line
+    tail = tail.replace("派工后登记（start 后追加 Run ID）", "").rstrip("\n")
+    return head + mark + "\n" + (tail + "\n" if tail else "") + line
 
 
 def card_project(root, data, args, info):
@@ -337,7 +379,8 @@ def card_project(root, data, args, info):
     gate = args.gate or ({"api":"http", "web":"browser"}.get(key, "git") if (args.kind or "implement") == "implement" else "git")
     accept = (args.accept or "").strip() or extract_acceptance(args.brief)
     scope = args.scope or []
-    title = prefix + " " + args.title
+    valid_title(args.title)
+    title = prefix + " " + args.title.strip()
     reused = bool(args.card)
     if args.card:
         card = get_card(args.card)
@@ -351,7 +394,7 @@ def card_project(root, data, args, info):
         card = unique([item for item in board(data)["cards"] if item["title"] == title], name)
         require(card and not card.get("chat") and card["column"] == "todo" and card["cwd"] == str(repo),
                 "建卡请求未确认，请先对账看板，避免重复建卡")
-    task = dict(feature=name.split(".")[0], title=args.title, repo=key, first=None, cardId=card["id"],
+    task = dict(feature=name.split(".")[0], title=args.title.strip(), repo=key, first=None, cardId=card["id"],
                 intake=dict(brief=args.brief, scope=scope, gate=gate, kind=args.kind or "implement",
                             mode=args.mode or "single", accept=accept, at=current_time()), failures=0)
     data["tasks"][name] = task
@@ -363,6 +406,15 @@ def card_project(root, data, args, info):
 def dispatch_body(data, run):
     """复用 intake 卡派工时的卡体：以 start 的 brief 为准，追加「## 派工说明」。"""
     return worker_message(data, run) + "\n\n## 派工说明\n" + run["brief"].strip()
+
+
+def record_run(data, run):
+    """派工后把 Run 登记进卡体「## Run」节（alma board edit --body）；已含该 Run ID 则不重复、不调用。"""
+    current = get_card(run["cardId"]).get("body") or ""
+    body = append_run(current, run)
+    if body != current.rstrip("\n"):
+        alma("board", "edit", run["cardId"], "--body", body)
+    return body
 
 
 def prepare_workspace(root, data, key, agent):
@@ -719,7 +771,11 @@ def worker_message(data, run):
         receipt += (" 另须单独一行以 EVIDENCE: 开头并用 | 分隔：gate=" + run["gate"] +
                     " | result=PASS或FAIL | method=实际工具或命令 | target=http://127.0.0.1:<显式端口>/<路径> | "
                     "checks=实际步骤与结果 | errors=0或具体错误")
-    return "\n".join(filter(None, ["硬边界（优先于本卡任务说明）：" + boundary, role, "任务说明：" + run["brief"], team,
+    intake = (data["tasks"].get(run["task"]) or {}).get("intake") or {}
+    card = card_body(run["task"], run["title"], intake.get("brief") or run["brief"],
+                     intake.get("accept") or extract_acceptance(run["brief"]), run["repo"], run["scope"], run["gate"],
+                     [run_line(run)])
+    return "\n".join(filter(None, ["硬边界（优先于本卡任务说明）：" + boundary, role, card, team,
         "项目 " + data["name"] + " / " + run["task"] + " / " + run["id"],
         "工作树 " + run["worktree"] + " 分支 " + run["branch"] + " 基线 " + run["base"],
         "只在 127.0.0.1 实测，运行资料放专属临时目录。禁止关其他进程、全局清理、写全局记忆或操作项目卡。",
@@ -750,6 +806,7 @@ def reserve(root, data, args, info):
             raise ValueError("团队任务请先由原团队完成；禁止自动转为直接派工")
     else:
         key, name = valid_key(args.repo), valid_key(args.task)
+        valid_title(args.title)
         require(key in data["repos"] and re.fullmatch(r"[\w-]+\.[\w-]+", name), "请用登记的仓库及 功能.任务 编号")
         kind, agent = args.kind, args.agent or "pi"
         task = data["tasks"].get(name)
@@ -768,7 +825,7 @@ def reserve(root, data, args, info):
         require(kind == "test" or scope, "写入任务必须给出 --scope 文件或目录，可重复")
         gate = args.gate or ({"api":"http", "web":"browser"}.get(key, "git") if kind == "implement" else "git")
         if intake:
-            require(task["repo"] == key and task["title"] == args.title, "已有同编号 intake 任务，--repo/--title 须与建卡时一致")
+            require(task["repo"] == key and task["title"] == args.title.strip(), "已有同编号 intake 任务，--repo/--title 须与建卡时一致")
         elif task:
             original = run_by_id(data, task["first"])
             require(task["repo"] == key and task["title"] == args.title and original["brief"] == args.brief and
@@ -957,6 +1014,7 @@ def launch(root, data, run):
         time.sleep(1)
     run.update(state="running", stage="attached", session=session)
     save(root, data)
+    record_run(data, run)
     alma("herdr", "group", "set", run["groupName"], "--pane", pane)
     return dict(run=run, live=live)
 
