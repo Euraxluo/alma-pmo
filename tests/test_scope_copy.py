@@ -225,6 +225,28 @@ class ScopeCopyCase(unittest.TestCase):
         return json.loads((self.root / ".alma/project-runtime.json").read_text())
 
     def test_integrate_pop_conflict_keeps_stash(self):
+        run, candidate, tree = self.pop_conflict()
+        self.seen = set()
+        with self.assertRaisesRegex(ValueError, "暂存恢复冲突.*stash@\\{0\\}.*git stash show -p.*git stash drop"):
+            self.run_main(["finish", "--run", "R0001", "--head", candidate, "--evidence", "验收通过", "--integrate"])
+        self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), candidate)   # 已 ff
+        self.assertIn("pmo-copied R0001", self.git(self.repo, "stash", "list"))  # stash 保留
+        kept = self.read()["runs"][0]["stashKept"]
+        self.assertEqual(kept["paths"], ["SKILL.md", "scripts/debug.log", "scripts/new.py"])
+        self.assertNotIn("pending", self.read()["runs"][0])
+        status = self.run_main(["status", "--run", "R0001"])
+        self.assertEqual(status["active"][0]["stashKept"]["ref"], "stash@{0}")
+        rec = self.run_main(["recover", "--run", "R0001"])
+        self.assertEqual(rec["runs"][0]["stashKept"]["paths"], ["SKILL.md", "scripts/debug.log", "scripts/new.py"])
+        # 用户按指引手工解决（接受任务版本）：清掉未合并索引、还原冲突文件、drop 保留的 stash，finish 续接完成结算
+        self.git(self.repo, "reset", "-q", "--", "SKILL.md")
+        self.git(self.repo, "checkout", "-q", "--", "SKILL.md")
+        self.git(self.repo, "stash", "drop")
+        report = self.run_main(["finish", "--run", "R0001", "--head", candidate, "--evidence", "验收通过", "--integrate"])
+        self.assertEqual(report["accepted"], "R0001")
+
+    def pop_conflict(self):
+        """复现现场：任务提交改了复制进来的 SKILL.md → finish --integrate pop 冲突，ff 已完成、stash 保留。"""
         run, candidate, tree = self.attached()
         # 任务期间用户把 keep.txt 也改脏（scope 外，不在 copiedPaths，不参与 stash）；与 ff 无关
         # 让 pop 必然冲突：执行者在复制进来的 SKILL.md 上继续改并提交（与用户的未提交改动同一 hunk）；
@@ -250,24 +272,47 @@ class ScopeCopyCase(unittest.TestCase):
         impl.update(reviewId="R0003", receipt=dict(verdict="PASS", digest="d", agentSessionId="s_p1"),
                     session=dict(agentSessionId="s_p1"), head=candidate)
         project.save(self.root, data)
-        self.seen = set()
-        with self.assertRaisesRegex(ValueError, "暂存恢复冲突.*stash@\\{0\\}.*git stash show -p.*git stash drop"):
+        return run, candidate, tree
+
+    def test_retry_finish_after_pop_conflict_resolves_stash_then_settles(self):
+        run, candidate, tree = self.pop_conflict()
+        with self.assertRaisesRegex(ValueError, "暂存恢复冲突"):
             self.run_main(["finish", "--run", "R0001", "--head", candidate, "--evidence", "验收通过", "--integrate"])
-        self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), candidate)   # 已 ff
-        self.assertIn("pmo-copied R0001", self.git(self.repo, "stash", "list"))  # stash 保留
-        kept = self.read()["runs"][0]["stashKept"]
-        self.assertEqual(kept["paths"], ["SKILL.md", "scripts/debug.log", "scripts/new.py"])
-        self.assertNotIn("pending", self.read()["runs"][0])
-        status = self.run_main(["status", "--run", "R0001"])
-        self.assertEqual(status["active"][0]["stashKept"]["ref"], "stash@{0}")
-        rec = self.run_main(["recover", "--run", "R0001"])
-        self.assertEqual(rec["runs"][0]["stashKept"]["paths"], ["SKILL.md", "scripts/debug.log", "scripts/new.py"])
-        # 用户按指引手工解决（接受任务版本）：清掉未合并索引、还原冲突文件、drop 保留的 stash，finish 续接完成结算
+        self.assertEqual(self.git(self.repo, "status", "--porcelain").count("UU"), 1)
+        # 用户按指引处理 UU（接受任务版本）但还没 drop stash → 直接重试 finish 应结算成功，不再被 sha256 校验挡住
         self.git(self.repo, "reset", "-q", "--", "SKILL.md")
         self.git(self.repo, "checkout", "-q", "--", "SKILL.md")
-        self.git(self.repo, "stash", "drop")
         report = self.run_main(["finish", "--run", "R0001", "--head", candidate, "--evidence", "验收通过", "--integrate"])
         self.assertEqual(report["accepted"], "R0001")
+        data = self.read()
+        done = data["runs"][0]
+        self.assertEqual((done["state"], done["integrated"]), ("accepted", True))
+        self.assertNotIn("pending", done)
+        self.assertEqual(done["stashKept"]["ref"], "stash@{0}")          # 仍提示用户处理残留 stash
+        self.assertEqual(data["repos"]["skill"]["integratedHead"], candidate)
+        self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), candidate)
+        self.assertEqual(len([c for c in self.stash_log if c[1][:2] == ("stash", "push")]), 1)  # 重试未再 stash
+        self.assertIn("pmo-copied R0001", self.git(self.repo, "stash", "list"))       # stash 未被工具动
+        self.assertEqual((self.repo / "SKILL.md").read_text(), "# user wip + executor\n")
+        self.assertNotIn("SKILL.md", self.git(self.repo, "status", "--porcelain"))
+
+    def test_retry_finish_after_pop_conflict_with_unresolved_uu_still_settles(self):
+        run, candidate, tree = self.pop_conflict()
+        with self.assertRaisesRegex(ValueError, "暂存恢复冲突"):
+            self.run_main(["finish", "--run", "R0001", "--head", candidate, "--evidence", "验收通过", "--integrate"])
+        before = self.git(self.repo, "status", "--porcelain")
+        self.assertIn("UU", before)
+        # 不处理 UU 直接重试：HEAD==head，跳过 copiedPaths 校验和 stash/ff/pop，直接结算
+        report = self.run_main(["finish", "--run", "R0001", "--head", candidate, "--evidence", "验收通过", "--integrate"])
+        self.assertEqual(report["accepted"], "R0001")
+        done = self.read()["runs"][0]
+        self.assertEqual((done["state"], done["integrated"]), ("accepted", True))
+        self.assertEqual(done["stashKept"]["paths"], ["SKILL.md", "scripts/debug.log", "scripts/new.py"])
+        self.assertEqual(self.git(self.repo, "status", "--porcelain"), before)      # 冲突现场原样留给用户
+        self.assertEqual(len([c for c in self.stash_log if c[1][:2] == ("stash", "push")]), 1)
+        status = self.run_main(["status", "--run", "R0001"])
+        self.assertEqual(status["history"][0]["stashKept"]["ref"], "stash@{0}")
+        self.assertEqual([e for e in status["errors"] if e[0] == "R0001"], [])
 
     def test_integrate_skips_stash_when_user_committed_copy(self):
         run, candidate, _ = self.attached()

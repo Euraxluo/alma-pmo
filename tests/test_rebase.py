@@ -185,6 +185,23 @@ class RebaseCase(parent_tests.ParentHarness):
         with self.assertRaisesRegex(ValueError, "rebase --run R0001"):
             self.run_main(["finish", "--run", "R0001", "--head", parent_tests.CANDIDATE, "--evidence", "验收通过"])
 
+    # P0-2d：根检出 HEAD 已等于候选（--copy pop 冲突后 ff 已完成）时不算 stale
+    def test_root_head_at_candidate_is_not_stale(self):
+        self.buried()
+        self.advance(parent_tests.CANDIDATE)               # ff 已把根检出推进到候选
+        data = self.read()
+        data["repos"]["skill"]["integratedHead"] = parent_tests.CANDIDATE
+        project.save(self.root, data)
+        self.assertFalse(project.stale_base(self.read()["runs"][0], self.read()))
+        report = self.run_main(["status", "--run", "R0001"])
+        self.assertFalse(any("候选基于旧锚点" in e[1] for e in report["errors"]), report["errors"])
+
+    def test_root_head_behind_candidate_is_still_stale(self):
+        self.buried()                                      # HEAD=NEW_ANCHOR != 候选，锚点落后
+        run = self.read()["runs"][0]
+        self.assertNotEqual(run["integrationBase"], NEW_ANCHOR)
+        self.assertTrue(project.stale_base(run, self.read()))
+
     def test_status_reports_stale_base(self):
         self.buried()
         report = self.run_main(["status", "--run", "R0001"])

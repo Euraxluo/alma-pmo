@@ -42,11 +42,16 @@ class RecoverCase(unittest.TestCase):
         project.save(self.root, self.data)
         self.stack = contextlib.ExitStack()
         self.addCleanup(self.stack.close)
+        self.git_calls = []
+        inner_git = self.fake_git
+        def logged_git(path, *args, raw=False):
+            self.git_calls.append((str(path), args))
+            return inner_git(path, *args, raw=raw)
         self.mock("project.get", self.fake_get)
         self.mock("native.alma", lambda *a: (_ for _ in ()).throw(AssertionError("recover 不得调用 alma")))
         self.mock("project.alma", lambda *a: (_ for _ in ()).throw(AssertionError("recover 不得调用 alma")))
-        self.mock("native.git", self.fake_git)
-        self.mock("project.git", self.fake_git)
+        self.mock("native.git", logged_git)
+        self.mock("project.git", logged_git)
         self.mock("native.workspaces", lambda: [dict(workspace_id="hc:1", folder=str(self.repo), label="ws")])
         self.thread_project = {}
         self.assign_calls = []
@@ -237,6 +242,52 @@ class RecoverCase(unittest.TestCase):
         self.recover()
         self.assertEqual(self.read(), before)
         self.assertNotIn("controlThread", json.loads(before))
+
+    # ---- P0-2d：已结算 Run 的树被清理后 status 不再报错 ----
+    def closed_run(self, ident="R0009", state="accepted"):
+        run = self.attached(ident=ident, state=state, column="done")
+        self.cards[0]["column"] = "done"
+        return run
+
+    def test_status_skips_removed_tree_for_closed_run(self):
+        self.intake()
+        run = self.closed_run()
+        import shutil
+        shutil.rmtree(run["worktree"])                      # 用户 worktree remove 后的现场
+        project.save(self.root, self.data)
+        report = self.status()
+        self.assertEqual([e for e in report["errors"] if e[0] == "R0009"], [], report["errors"])
+        self.assertEqual([h["run"] for h in report["history"]], ["R0009"])
+        self.assertEqual(report["history"][0]["live"], "frozen")
+        # closed run 不再触碰树目录：任何 git -C <tree> 调用都不该发生
+        self.assertFalse(any(Path(c[0]) == Path(run["worktree"]) for c in self.git_calls), self.git_calls)
+
+    def test_status_skips_removed_tree_for_cancelled_and_superseded(self):
+        self.intake()
+        for ident, state in (("R0009", "cancelled"), ("R0010", "superseded")):
+            self.closed_run(ident=ident, state=state)
+            import shutil
+            shutil.rmtree(self.data["runs"][-1]["worktree"])
+        project.save(self.root, self.data)
+        report = self.status()
+        self.assertEqual([e for e in report["errors"] if e[0] in ("R0009", "R0010")], [], report["errors"])
+
+    def test_status_still_reports_removed_tree_for_active_run(self):
+        self.intake()
+        run = self.attached()
+        import shutil
+        shutil.rmtree(run["worktree"])
+        project.save(self.root, self.data)
+        report = self.status()
+        self.assertTrue(any(e[0] == "R0001" and "工作树" in e[1] for e in report["errors"]), report["errors"])
+
+    def status(self):
+        out = io.StringIO()
+        with (mock.patch.object(sys, "argv", ["project.py", "--path", str(self.root), "status"]),
+              mock.patch.object(project.native, "require_pmo", lambda: None),
+              contextlib.redirect_stdout(out)):
+            print(json.dumps(project.main(), ensure_ascii=False))
+        return json.loads(out.getvalue())
 
     def test_unregistered_card_reported_in_errors(self):
         self.cards.append(card_item("c_stray", "手工卡"))

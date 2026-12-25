@@ -643,8 +643,14 @@ def copied_still_dirty(run, data):
 
 def stale_base(run, data):
     """实现 Run 的锚点落后于集成分支（其他任务集成推进）；review/continue/finish 都会被拒，需 rebase。"""
+    base = data["repos"][data["tasks"][run["task"]]["repo"]]["integratedHead"]
     return (bool(run["writer"]) and not run.get("reviewOf") and run.get("integrationBase")
-            and run["integrationBase"] != data["repos"][data["tasks"][run["task"]]["repo"]]["integratedHead"])
+            and run["integrationBase"] != base and git(run["repo"], "rev-parse", "HEAD") != run.get("head"))
+
+
+def root_at_candidate(run):
+    """根检出 HEAD 已是候选提交：ff 已完成（通常是 pop 冲突后重试），不再走校验/stash/ff/pop，直接结算。"""
+    return git(run["repo"], "rev-parse", "HEAD") == run["head"]
 
 
 def rebase_run(root, data, args):
@@ -1091,7 +1097,7 @@ def settle(root, data, run):
         verify_roots(data, run)
         require(git(repo, "rev-parse", "HEAD") in (run["integrationBase"], run["head"]), "集成基线已经变化，需重验"
                 "（其他任务已集成推进集成分支，ff-only 拒绝）")
-        if git(repo, "rev-parse", "HEAD") != run["head"]:
+        if not root_at_candidate(run):
             stash_paths = copied_still_dirty(run, data) if run.get("copiedPaths") else []
             if not stash_paths:
                 try:
@@ -1217,11 +1223,16 @@ def close_run(root, data, args):
                                      " 重锚后重新 review") from None
             else:
                 # ff 前最后一道：reserve 到 finish 可能隔数小时，用户可能新增了 scope 内的改动
-                hits = check_scope_dirty(data, data["tasks"][run["task"]]["repo"], run["scope"])
-                copied = set(copied_still_dirty(run, data)) if run.get("copiedPaths") else set()
-                root_hits = [p for p in next((h for t, h in hits if t is None), []) if p not in copied]
-                require(not root_hits, "快进前发现根检出 scope 内有未提交改动，请用户先提交或暂存后重试 finish: "
-                        + ", ".join(root_hits[:5]))
+                if root_at_candidate(run):
+                    # ff 已完成（pop 冲突后重试）：根检出的 UU/脏文件是用户待处理的现场，不再是 ff 阻塞项；
+                    # 跳过 scope 脏检查与 copiedPaths sha 校验，settle 直接结算
+                    pass
+                else:
+                    hits = check_scope_dirty(data, data["tasks"][run["task"]]["repo"], run["scope"])
+                    copied = set(copied_still_dirty(run, data)) if run.get("copiedPaths") else set()
+                    root_hits = [p for p in next((h for t, h in hits if t is None), []) if p not in copied]
+                    require(not root_hits, "快进前发现根检出 scope 内有未提交改动，请用户先提交或暂存后重试 finish: "
+                            + ", ".join(root_hits[:5]))
     run["pending"] = pending
     save(root, data)
     try:
@@ -1314,6 +1325,10 @@ def inspect_project(root, data, info, args):
                     continue
                 card = checked_card(data, run)
                 require(card["column"] == "done", "已结算任务卡被重新打开")
+                # 已结算 Run 的任务树通常已被删除（worktree remove）：不再触碰树目录，会话核实失败也不报错
+                if not Path(run["worktree"]).is_dir():
+                    summary["live"] = "frozen"
+                    continue
                 summary["live"], _ = native.observe(run, card, spaces)
                 if summary["live"] in ("missing", "offline"):
                     errors.append([run["id"], "历史会话不可核实，保留冻结结果，禁止冒充恢复"])
