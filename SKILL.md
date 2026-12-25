@@ -47,10 +47,11 @@ description: "alma-pmo（@pmo，slug=pmo 的唯一项目管理 Bot）：含零�
 PM=~/.config/alma/skills/alma-pmo/scripts/create_project_bundle.sh
 ROOT=~/AlmaProjects/<短名>
 "$PM" --path "$ROOT" init --name "项目全名" --repos api,web
+# 纳管已有仓库或 worktree：--repos "app=/abs/path/to/repo"（普通检出或 linked worktree 均可）
 "$PM" --path "$ROOT" status
 ~~~
 
-下列命令都接在同一个入口的 `--path` 后。单仓通常 `--repos app`。新建项目由 @pmo 自行 init；开发前固定接口、端口、需求、可修改相对文件和验收方法。由 Coding Agent 写产品代码，不让用户手动建项目。独立任务可分别 `start --mode parallel`；不要重复派发。
+下列命令都接在同一个入口的 `--path` 后。单仓通常 `--repos app`；`alias=/abs/path` 可把用户已有的仓库/worktree 登记进项目（根检出允许有未提交改动，但 `--scope` 不得与之重叠，集成走该仓当前分支的 ff-only）。新建项目由 @pmo 自行 init；开发前固定接口、端口、需求、可修改相对文件和验收方法。由 Coding Agent 写产品代码，不让用户手动建项目。独立任务可分别 `start --mode parallel`；不要重复派发。
 
 ~~~text
 start --task F001.T01 --repo api --title "后端" --brief "业务、契约、自测、实测证据" --scope server.py --scope tests --mode parallel --gate http
@@ -86,13 +87,13 @@ EVIDENCE: gate=browser | result=PASS | method=alma browser | target=http://127.0
 
 - 实现与评审只在当前任务树或系统临时副本中实测，只监听 `127.0.0.1`；测试结束自行停止本轮进程/浏览器页面并清理自己的临时文件。禁止修改或清理主仓运行态、按端口清场、关闭他人浏览器、写全局记忆。
 - `review`/`finish` 对非 git 的 PASS 强制校验 EVIDENCE：缺失、字段不全、`result/gate` 不一致或 `target` 不是显式端口的 `127.0.0.1` URL 都失败。可先 `sync --remind` 让原执行补正回执；也可对证据契约不合规的 PASS 评审执行 `reject`（`rejectBasis=invalid-evidence`）再返工；真实 FAIL 直接 `reject`。
-- 前后端分离：API 独立评审 `finish` 后，`finish` 实现并 `--integrate` 快进 API main；页面评审再以该已集成 API main 联调，并在 `checks` 写明 API SHA 或行为证据。集成是同一冻结 SHA 的 ff-only 快进，不再要求 PMO 再跑一次 `probe --main`；如需验证真实部署或持续预览，另起验证 Run 用原生浏览器/预览能力完成。
+- 前后端分离：API 独立评审 `finish` 后，`finish` 实现并 `--integrate` 快进 API 仓的集成分支；页面评审再以该已集成 API 基线联调，并在 `checks` 写明 API SHA 或行为证据。集成是同一冻结 SHA 的 ff-only 快进，不再要求 PMO 再跑一次 `probe --main`；如需验证真实部署或持续预览，另起验证 Run 用原生浏览器/预览能力完成。
 - 交付时只能报告实际证据对应的版本、已验证行为、地址是否仍在监听和未验证项；不能把已停止的临时地址当可访问预览。
 
 ## 恢复、团队与边界
 
 - 执行后分段等，先 `status`，再按 Run `sync`。Doing 长时间无进展、卡停但 Agent 未完、身份不一致时先查原 Pane，不能因 idle 就完成。发生中断只重试完全相同管理命令；出现待确认的外部操作先查原卡，不另派。仅原会话已停且缺回执可 `sync --run ID --remind` 补证一次；卡被提前移到 Done 或 Doing 停滞时，核实原会话回执后 `sync --run ID --reopen` 只恢复 Review，不算通过。普通追问不另建 Run。
-- 评审失败先 reject 评审 Run，再 rework 原实现 Run，保留原 SHA，禁止用新业务编号躲避。连续三次失败先阻塞，分析新策略再 rework 加 `--resolution`。评审成功先 finish 评审，再以固定 SHA 按授权快进 main。无回执、证据不合规、未验收、失败、被替代、取消、部分仓通过都不等于功能交付。取消先处理关联评审；`cancelPending` 不是已取消，先核实实际停止再重试 cancel；保留未提交变更和树。
+- 评审失败先 reject 评审 Run，再 rework 原实现 Run，保留原 SHA，禁止用新业务编号躲避。连续三次失败先阻塞，分析新策略再 rework 加 `--resolution`。评审成功先 finish 评审，再以固定 SHA 按授权快进登记的集成分支。无回执、证据不合规、未验收、失败、被替代、取消、部分仓通过都不等于功能交付。取消先处理关联评审；`cancelPending` 不是已取消，先核实实际停止再重试 cancel；保留未提交变更和树。
 - 归档回读不等于恢复成功。live、已归档、仅 shell、离线、丢失与冲突分开。只剩缓存不能冒充原会话，不能强制改 Session 标识或使用他人的 Pane。
 - `--mode single|parallel` 是调度；`--executor direct|swarm|legion` 是执行方式，默认 direct。一个 Run 只用一种。Lead 只协调，不重复启动。Subagent 只向父调用回报。团队由卡片里的唯一协调会话使用原生技能派发，必须在回收会话前 `sync --run ID --team <真实 sw_ 或 op_ ID>`；Swarm Message Board、Legion Operation Board 不是 Kanban。
 - Swarm 加 `--executor swarm --members author,scout`，成员使用本任务 cwd，最多首位成员按允许范围写入。成员逐一发 `@coordinator [done]` 验证结果，协调者最后结算。写入仍需独立评审。Legion 仅 `--kind test --executor legion --squad sq_实际值 --members 名称1,名称2`；显式本机任务，先查实际 Base、目录、成员，不能 auto 或远端回退；不得代用户确认，不得用手动 stop 冒充 won。缺实际成员、报告、轮次或 debrief 不得结单。

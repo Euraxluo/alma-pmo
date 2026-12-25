@@ -47,10 +47,24 @@ def valid_key(value):
 
 def repo_path(root, data, alias):
     record = data["repos"][alias]
-    repo = root / (root.name + "-" + valid_key(alias))
+    repo = Path(record["path"]) if record.get("external") else root / (root.name + "-" + valid_key(alias))
     require(not repo.is_symlink() and repo.resolve() == repo and record.get("path", str(repo)) == str(repo),
             "仓库路径变化或目录为链接")
     return repo
+
+
+def parse_repos(spec):
+    """`alias` → (alias, None); `alias=/abs/path` → (alias, Path)."""
+    result = {}
+    for item in spec.split(","):
+        item = item.strip()
+        alias, _, path = item.partition("=")
+        valid_key(alias)
+        path = Path(path).expanduser() if path else None
+        require(path is None or (path.is_absolute() and ".." not in path.parts), "外部仓库路径必须是绝对路径: " + item)
+        require(alias not in result or result[alias] == path, "仓库别名重复: " + alias)
+        result[alias] = path
+    return result
 
 
 def read_index(root):
@@ -72,7 +86,7 @@ def board(data):
 def initialize(root, args):
     require(root != Path.home() and root.parent != root, "请指定独立项目目录")
     require(args.name.strip() and not args.name.startswith("-"), "项目名称无效")
-    repos = sorted({valid_key(key.strip()) for key in args.repos.split(",")})
+    repos = parse_repos(args.repos)
     index = root / ".alma/project-runtime.json"
     require(not index.is_symlink(), "项目索引不能是链接")
     if root.exists() and not index.exists():
@@ -84,7 +98,7 @@ def initialize(root, args):
         if index.exists():
             data = read_index(root)
             require(data["schema"] == SCHEMA, "旧项目只读，不升级或覆盖")
-            require(data["name"] == args.name and repos == sorted(data["repos"]), "名称或仓库集合与原项目不匹配")
+            require(data["name"] == args.name and sorted(repos) == sorted(data["repos"]), "名称或仓库集合与原项目不匹配")
         else:
             require(not any(folder.iterdir()), "此目录已有其他项目数据")
             data = dict(schema=SCHEMA, name=args.name, root=str(root),
@@ -111,10 +125,27 @@ def initialize(root, args):
         data["boardId"] = found["id"]
         save(root, data)
         board(data)
-        for key in repos:
+        for key in sorted(repos):
             repo = repo_path(root, data, key)
             require(not repo.is_symlink(), "仓库目录不能是链接")
             record = data["repos"][key]
+            if record.get("external"):
+                # 已登记的外部仓库：只校验现场，不改写记录
+                require((repo / ".git").exists() and Path(git(repo, "rev-parse", "--show-toplevel")).resolve() == repo,
+                        "外部仓库目录不匹配: " + str(repo))
+                continue
+            if repos[key] is not None:
+                # 新登记外部仓库（普通检出或 linked worktree 均可）
+                repo = repos[key]
+                require(repo.is_dir() and (repo / ".git").exists(), "外部仓库不存在或不是 Git 仓库: " + str(repo))
+                require(not repo.is_symlink() and repo.resolve() == repo, "外部仓库目录不能是链接")
+                require(Path(git(repo, "rev-parse", "--show-toplevel")).resolve() == repo, "外部仓库根目录错误")
+                branch = git(repo, "branch", "--show-current")
+                require(branch, "外部仓库处于 detached HEAD，请先检出分支")
+                record.update(external=True, machine="local", branch=branch, dir=repo.name, path=str(repo),
+                              integratedHead=git(repo, "rev-parse", "HEAD"), workspaceId=None)
+                save(root, data)
+                continue
             if not (repo / ".git").is_dir():
                 require(not record.get("path") and (not repo.exists() or not any(repo.iterdir())), "仓库目录冲突或已丢失")
                 command("git", "init", "-b", "main", str(repo))
@@ -125,7 +156,9 @@ def initialize(root, args):
                     git(repo, "commit", "--allow-empty", "-m", "Initialize " + key)
                 record.update(machine="local", integratedHead=git(repo, "rev-parse", "HEAD"), dir=repo.name, path=str(repo), workspaceId=None)
                 save(root, data)
-        return dict(schema=SCHEMA, project=data["projectId"], board=data["boardId"], root=str(root), repos=repos)
+        return dict(schema=SCHEMA, project=data["projectId"], board=data["boardId"], root=str(root),
+                    repos={key: {"external": bool(data["repos"][key].get("external")),
+                                 "path": data["repos"][key]["path"]} for key in sorted(data["repos"])})
 
 
 def prepare_workspace(root, data, key, agent):
@@ -154,7 +187,7 @@ def get_card(card_id):
 def check_tree(run):
     repo = Path(run["repo"])
     tree = Path(run["worktree"])
-    require(tree.resolve() == tree and repo.resolve() == repo and (repo / ".git").is_dir(), "工作树路径异常")
+    require(tree.resolve() == tree and repo.resolve() == repo and (repo / ".git").exists(), "工作树路径异常")
     require(tree.is_dir() and Path(git(tree, "rev-parse", "--show-toplevel")).resolve() == tree, "工作树已失效")
     require(git(tree, "rev-parse", "--path-format=absolute", "--git-common-dir") ==
             git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"), "工作树与仓库不匹配")
@@ -208,9 +241,47 @@ def verify_roots(data, integrating=None):
         expected = {record["integratedHead"]}
         if integrating and integrating["repo"] == str(repo):
             expected.add(integrating["head"])
+        if record.get("external"):
+            # 外部仓库：根检出可能带着用户的未提交改动，只锚定分支与集成基线；
+            # 脏文件与任务的重叠由 reserve 的 scope 检查提前拒绝，ff-only 本身也不会覆盖。
+            require(record["machine"] == "local" and git(repo, "branch", "--show-current") == record.get("branch")
+                    and git(repo, "rev-parse", "HEAD") in expected,
+                    alias + " 集成分支已切换或集成基线已变化，需重验")
+            continue
         require(record["machine"] == "local" and git(repo, "branch", "--show-current") == "main" and
                 git(repo, "rev-parse", "HEAD") in expected and not git(repo, "status", "--porcelain", "-uall"),
                 alias + " 根检出有未提交修改或集成基线已变化，需重验")
+
+
+def dirty_paths(repo):
+    """根检出未提交改动的路径集合（含 untracked 展开到文件），用于 scope 重叠检查。
+    不能走 native.command()：它会 strip()，吃掉首行 ` M path` 的行首空格导致错位。"""
+    result = subprocess.run(["git", "--no-optional-locks", "-C", str(repo), "status", "--porcelain", "-z", "-uall"],
+                            capture_output=True, text=True, timeout=90)
+    require(result.returncode == 0, "git status 失败: " + (result.stderr or "").strip()[:200])
+    entries = result.stdout.split("\0")
+    paths, i = set(), 0
+    while i < len(entries):
+        entry = entries[i]
+        i += 1
+        if not entry:
+            continue
+        code, path = entry[:2], entry[3:]
+        paths.add(path)
+        if code[0] in "RC":  # rename/copy：-z 格式下一个条目是原路径
+            if i < len(entries):
+                paths.add(entries[i])
+                i += 1
+    return paths
+
+
+def check_scope_dirty(data, alias, scope):
+    if not scope:
+        return []
+    repo = repo_path(Path(data["root"]), data, alias)
+    overlap = sorted(path for path in dirty_paths(repo)
+                     if any(path == prefix or path.startswith(prefix + "/") for prefix in scope))
+    return overlap
 
 
 def check_scope(run, head):
@@ -226,9 +297,15 @@ def check_scope(run, head):
 
 
 def check_team_trees(data, run):
+    alias = current_run(data, run)["repo"]
+    record = data["repos"][alias]
     allowed = {item["worktree"] for item in data["runs"] if item["repo"] == run["repo"]}
     trees = git(run["repo"], "worktree", "list", "--porcelain").splitlines()
     actual = {line[9:] for line in trees if line.startswith("worktree ")}
+    if record.get("external"):
+        # 外部仓库里用户自己的 worktree 不归 PMO 管，只审计本项目的任务树目录
+        owned = str(Path(data["root"]) / ".worktrees" / alias) + "/"
+        actual = {tree for tree in actual if tree.startswith(owned)} | {run["repo"]}
     require(actual <= allowed | {run["repo"]}, "团队出现未登记的工作树")
     for tree in actual - {run["repo"], run["worktree"]}:
         latest = next(item for item in reversed(data["runs"]) if item["worktree"] == tree)
@@ -317,6 +394,8 @@ def reserve(root, data, args, info):
         require(not native.local_squad(data, squad, members).get("activeOp"), "小队已有活动 Operation，禁止重派")
     verify_roots(data)
     repo = repo_path(root, data, key)
+    overlap = check_scope_dirty(data, key, scope)
+    require(not overlap, "--scope 与根检出未提交改动重叠，请缩小范围或先提交/暂存: " + ", ".join(overlap[:5]))
     base = git(repo, "rev-parse", "HEAD")
     integration_base = base
     ident = "R%04d" % (len(data["runs"]) + 1)
@@ -325,7 +404,7 @@ def reserve(root, data, args, info):
         require(parent["state"] in ("running", "changes_requested", "failed", "cancelled", "blocked") and
                 not parent.get("pending"), "当前状态不能发起下一轮")
         integration_base = parent["integrationBase"]
-        require(base == integration_base, "main 已推进，请重新确定候选，不能复用旧基线")
+        require(base == integration_base, "集成分支已推进，请重新确定候选，不能复用旧基线")
         base = check_tree(parent)
         check_scope(parent, base)
         if args.action == "review":
@@ -609,7 +688,8 @@ def close_run(root, data, args):
                 require(not review["receipt"].get("gateError"),
                         "独立评审证据契约不合规: " + str(review["receipt"].get("gateError")))
             if not integrate:
-                git(run["repo"], "merge-base", "--is-ancestor", head, "main")
+                anchor = data["repos"][data["tasks"][run["task"]]["repo"]]["integratedHead"]
+                git(run["repo"], "merge-base", "--is-ancestor", anchor, head)
     run["pending"] = pending
     save(root, data)
     return settle(root, data, run)
@@ -720,6 +800,9 @@ def inspect_project(root, data, info, args):
     if write:
         save(root, data)
     return dict(schema=SCHEMA, project=data["projectId"], board=data["boardId"], counts=info["board"]["counts"],
+                repos={alias: dict(external=bool(record.get("external")), branch=record.get("branch") or "main",
+                                   integratedHead=record["integratedHead"])
+                       for alias, record in data["repos"].items()},
                 tasks=len(data["tasks"]),
                 deliveries=sum(1 for task in data["tasks"].values()
                                if run_by_id(data, task["current"])["state"] == "accepted"),
@@ -732,7 +815,8 @@ def parse():
     commands = parser.add_subparsers(dest="action", required=True)
     create = commands.add_parser("init")
     create.add_argument("--name", required=True)
-    create.add_argument("--repos", required=True)
+    create.add_argument("--repos", required=True,
+                        help="逗号分隔；`alias` 在项目根新建仓库，`alias=/abs/path` 登记已有仓库或 worktree")
     start = commands.add_parser("start")
     start.add_argument("--task", required=True)
     start.add_argument("--repo", required=True)
