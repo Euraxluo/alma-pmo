@@ -14,6 +14,9 @@ card（intake）——先建卡、不建 worktree、不依赖 Herdr Workspace：
       brief 以 start 为准并追加到卡体「## 派工说明」。
 
 start：登记任务、预留工作树与主卡并派工；同一 task 重复 start 幂等返回已有 Run。
+    --copy（仅首次派工）：scope 与根检出未提交改动重叠时不拒绝，按根检出工作区当前内容复制进任务树并在 run 记录
+    copiedPaths（来源 root-workspace + sha256）；finish --integrate 对这些路径不再因根检出脏而拒绝，但要求根检出
+    内容仍与记录一致，ff 前只 stash 这些路径、ff 后 pop；pop 冲突则保留 stash 并报错指引。
 其余命令均以 --run 指定 Run；status 只读，finish/reject/cancel 结算，rebase 为外部仓重锚恢复路径
 （锚点过期两种来源：用户在根检出自行 commit；同仓其他任务 finish --integrate 推进集成分支。判定依据是 Run 自己的
 integrationBase 是否等于根检出 HEAD；成功后 base/integrationBase 换为新锚点、旧回执作废、必须重新 review）。
@@ -36,6 +39,7 @@ import math
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -510,6 +514,53 @@ def check_scope_dirty(data, alias, scope, exclude_tree=None):
     return [(t, h) for t, h in result if h]
 
 
+COPIED_NOTE = ("本 Run 以 --copy 启动：下列路径在派工时与根检出未提交改动重叠，已按根检出工作区当前内容复制进任务树"
+               "（未提交、不属于任何提交），执行者在其上继续修改并随本任务提交；集成时要求根检出这些文件保持派工时内容。")
+
+
+def copy_dirty(root_repo, tree, paths):
+    """把根检出工作区当前内容（非 HEAD 版本）复制进任务树。目录类路径递归复制文件；符号链接原样保留。"""
+    copied = []
+    for path in paths:
+        source, target = root_repo / path, tree / path
+        files = sorted(source.rglob("*")) if source.is_dir() and not source.is_symlink() else [source]
+        for item in files:
+            if item.is_dir() and not item.is_symlink():
+                continue
+            rel = item.relative_to(root_repo).as_posix()
+            target_file = tree / rel
+            target_file.parent.mkdir(parents=True, exist_ok=True)
+            if item.is_symlink():
+                target_file.unlink(missing_ok=True)
+                target_file.symlink_to(os.readlink(item))
+                content = os.readlink(item).encode()
+            else:
+                content = item.read_bytes()
+                target_file.write_bytes(content)
+                shutil.copymode(item, target_file)
+            copied.append(dict(path=rel, sha256=hashlib.sha256(content).hexdigest()))
+    return copied
+
+
+def copied_still_dirty(run, data):
+    """集成前校验 copiedPaths：根检出这些文件必须仍是未提交状态且内容与 start --copy 记录一致。
+    返回 [路径]（仍脏且 sha 一致，ff 前需要 stash）；用户已提交（不再脏）的路径跳过；sha 变化则拒绝。"""
+    repo = run["repo"]
+    dirty = dirty_paths(repo) | ignored_paths(repo)
+    fresh = []
+    for item in run["copiedPaths"]["paths"]:
+        path = item["path"]
+        if path not in dirty:
+            continue  # 用户在任务期间已提交/还原该文件：ff 不会覆盖本地修改，无需 stash
+        source = Path(repo) / path
+        digest = hashlib.sha256(source.read_bytes()).hexdigest() if source.is_file() else None
+        require(digest == item["sha256"],
+                "根检出 " + path + " 在 start --copy 之后又被修改（与派工时复制的内容不一致），"
+                "请用户确认该文件去留后再重试 finish: " + path)
+        fresh.append(path)
+    return fresh
+
+
 def stale_base(run, data):
     """实现 Run 的锚点落后于集成分支（其他任务集成推进）；review/continue/finish 都会被拒，需 rebase。"""
     return (bool(run["writer"]) and not run.get("reviewOf") and run.get("integrationBase")
@@ -623,6 +674,8 @@ def worker_message(data, run):
                 "接口/页面验收由本 Run 使用 Alma 原生 browser/iab/preview 或既有工具实测，不得要求 PMO 代跑浏览器或探针。")
     role = "只读核验，不得改文件或提交。" if not run["writer"] else (
         "仅改指定树中的 " + ", ".join(run["scope"]) + "，本地提交到任务分支，禁止推送。")
+    if run.get("copiedPaths"):
+        role += " 注意：" + COPIED_NOTE + " 路径: " + ", ".join(item["path"] for item in run["copiedPaths"]["paths"]) + "。"
     team = ""
     if run["executor"] == "swarm":
         team = ("你是本次 Swarm 唯一协调者，先读原生 swarm 技能，用 alma swarm 在本树创建这些成员："
@@ -650,6 +703,7 @@ def reserve(root, data, args, info):
     intake = None  # 仅首次派工分支会赋值；parent 路径（review/continue/rework）必须保持 None
     if parent:
         require(not parent.get("reviewOf"), "请使用实现或测试 Run ID")
+        require(not getattr(args, "copy", False), "--copy 仅首次派工可用，continue/rework/review 不接受")
         child = unique([item for item in data["runs"] if item.get("previous") == args.run
                         and item["action"] == args.action and item["state"] != "cancelled"], args.run)
         if child:
@@ -701,14 +755,16 @@ def reserve(root, data, args, info):
     verify_roots(data)
     repo = repo_path(root, data, key)
     sibling_hits = []
+    copy = bool(getattr(args, "copy", False)) and not parent
     if not parent:
         # 只在首次派工时查；continue/rework/review 不查（它们不碰根检出，留给 finish --integrate 重查）
         # 根检出命中 → 拒绝；其他同 common-dir 树命中 → 不拒但写进 run，status 时作为 errors 提示
         hits = check_scope_dirty(data, key, scope)
         root_hits = next((h for t, h in hits if t is None), [])
         sibling_hits = [(t, h) for t, h in hits if t is not None]
-        require(not root_hits, "--scope 与根检出未提交改动重叠，请缩小范围或先提交/暂存"
-                "（如需 PMO 接手未提交改动，请先 commit 后用 rebase 重锚）: " + ", ".join(root_hits[:5]))
+        if not (copy and root_hits):  # --copy 且重叠 → 降级放行，树建好后按根检出工作区当前内容复制
+            require(not root_hits, "--scope 与根检出未提交改动重叠，请缩小范围或先提交/暂存"
+                    "（如需 PMO 接手未提交改动，请先 commit 后用 rebase 重锚）: " + ", ".join(root_hits[:5]))
     base = git(repo, "rev-parse", "HEAD")
     integration_base = base
     ident = "R%04d" % (len(data["runs"]) + 1)
@@ -775,6 +831,10 @@ def reserve(root, data, args, info):
                executionContext=dict(kind="alma-thread", threadId=os.environ["ALMA_THREAD_ID"], workspaceId=workspace))
     if sibling_hits:
         run["siblingDirty"] = sibling_hits
+    if copy and root_hits:
+        run["copiedPaths"] = dict(source="root-workspace", copiedAt=current_time(),
+                                  paths=[p for p in root_hits])
+        run["brief"] = args.brief + "\n\n" + COPIED_NOTE + " 路径: " + ", ".join(root_hits)
     if parent:
         run["previous"] = parent["id"]
         if kind == "review":
@@ -809,7 +869,12 @@ def launch(root, data, run):
         if not tree.exists():
             git(run["repo"], "worktree", "add", "-b", run["branch"], str(tree), run["base"])
         require(check_tree(run) == run["base"], "工作树在派工前漂移")
-        check_scope(run, run["base"])
+        if run.get("copiedPaths"):
+            # 树已建在 base 上，现在把根检出未提交内容盖上去；执行者在此基础上继续改并提交（提交后 check_scope 自然放行）
+            run["copiedPaths"]["paths"] = copy_dirty(Path(run["repo"]), tree, run["copiedPaths"]["paths"])
+            run["copiedPaths"]["rootHead"] = run["base"]
+        else:
+            check_scope(run, run["base"])  # 带复制内容的树本就不干净，跳过；执行者提交后由 check_scope 把关
         run["stage"] = "tree_ready"
         save(root, data)
     if not run.get("cardId"):
@@ -895,6 +960,40 @@ def freeze(data, run, head, verdict, team_id):
     run.update(session=session, head=head, receipt=proof)
 
 
+def integrate_copied(root, data, run, paths):
+    """copiedPaths 内根检出仍脏的文件挡住 ff：只 stash 这些路径（git stash push --all -- <paths>，含
+    untracked/ignored），ff 后 pop。pop 冲突不猜：保留 stash 并报错指引；此时 ff 已是事实，先把 integratedHead
+    推进并落盘（否则 verify_roots 会把重试 finish 拒在门外），用户处理完 stash 后重试 finish 完成结算。"""
+    repo = run["repo"]
+    try:
+        git(repo, "stash", "push", "--all", "-m", "pmo-copied " + run["id"], "--", *paths)
+    except ValueError as exc:
+        raise ValueError("copiedPaths 暂存失败，未做快进，pending 已撤回: " + str(exc)[:200]) from None
+    try:
+        git(repo, "merge", "--ff-only", run["head"])
+    except ValueError as exc:
+        try:
+            git(repo, "stash", "pop")
+        except ValueError:
+            run["stashKept"] = dict(ref="stash@{0}", paths=paths, head=None)
+            save(root, data)
+            raise ValueError("快进被拒且 copiedPaths 暂存恢复失败：stash 保留为 stash@{0}，请用户核对后 "
+                             "git stash show -p stash@{0} && git stash pop；pending 已撤回: " + str(exc)[:200]) from None
+        raise ValueError("快进被拒（分叉），已恢复暂存的 copiedPaths，pending 已撤回: " + str(exc)[:200]) from None
+    try:
+        git(repo, "stash", "pop")
+    except ValueError:
+        run["stashKept"] = dict(ref="stash@{0}", paths=paths, head=run["head"])
+        data["repos"][data["tasks"][run["task"]]["repo"]]["integratedHead"] = run["head"]
+        run["integrated"] = True
+        save(root, data)
+        raise ValueError("copiedPaths 暂存恢复冲突：根检出用户未提交改动与任务提交改了同一处，stash 已保留为 stash@{0}（"
+                         + ", ".join(paths[:5]) + "），未自动处理。请用户在根检出先 git stash show -p stash@{0} 核对："
+                         "接受任务版本则 git reset -q -- <冲突文件> && git checkout -- <冲突文件> && git stash drop；"
+                         "要保留自己的改动则手工合并后 git stash drop。本 Run 已快进到 " +
+                         run["head"][:9] + "，处理后重试 finish 完成结算") from None
+
+
 def settle(root, data, run):
     pending = run["pending"]
     outcome = pending["outcome"]
@@ -907,11 +1006,15 @@ def settle(root, data, run):
         require(git(repo, "rev-parse", "HEAD") in (run["integrationBase"], run["head"]), "集成基线已经变化，需重验"
                 "（其他任务已集成推进集成分支，ff-only 拒绝）")
         if git(repo, "rev-parse", "HEAD") != run["head"]:
-            try:
-                git(repo, "merge", "--ff-only", run["head"])
-            except ValueError as exc:
-                raise ValueError("快进被拒（根检出有 scope 内未提交改动或分叉），pending 已撤回，"
-                                 "可 cancel 或请用户提交后重试 finish: " + str(exc)[:200]) from None
+            stash_paths = copied_still_dirty(run, data) if run.get("copiedPaths") else []
+            if not stash_paths:
+                try:
+                    git(repo, "merge", "--ff-only", run["head"])
+                except ValueError as exc:
+                    raise ValueError("快进被拒（根检出有 scope 内未提交改动或分叉），pending 已撤回，"
+                                     "可 cancel 或请用户提交后重试 finish: " + str(exc)[:200]) from None
+            else:
+                integrate_copied(root, data, run, stash_paths)
         require(git(repo, "rev-parse", "HEAD") == run["head"], "快进结果与冻结提交不同")
         data["repos"][task["repo"]]["integratedHead"] = run["head"]
         run["integrated"] = True
@@ -1029,7 +1132,8 @@ def close_run(root, data, args):
             else:
                 # ff 前最后一道：reserve 到 finish 可能隔数小时，用户可能新增了 scope 内的改动
                 hits = check_scope_dirty(data, data["tasks"][run["task"]]["repo"], run["scope"])
-                root_hits = next((h for t, h in hits if t is None), [])
+                copied = set(copied_still_dirty(run, data)) if run.get("copiedPaths") else set()
+                root_hits = [p for p in next((h for t, h in hits if t is None), []) if p not in copied]
                 require(not root_hits, "快进前发现根检出 scope 内有未提交改动，请用户先提交或暂存后重试 finish: "
                         + ", ".join(root_hits[:5]))
     run["pending"] = pending
@@ -1107,6 +1211,10 @@ def inspect_project(root, data, info, args):
             summary = dict(run=run["id"], task=run["task"], state=run["state"], card=run.get("cardId"),
                            kind=run["kind"], executor=run["executor"], gate=run.get("gate"),
                            head=run.get("head"), session=run.get("session"))
+            if run.get("copiedPaths"):
+                summary["copiedPaths"] = run["copiedPaths"]
+            if run.get("stashKept"):
+                summary["stashKept"] = run["stashKept"]
             if run["state"] in CLOSED:
                 history.append(summary)
                 if recycled or not run.get("cardId"):
@@ -1228,6 +1336,10 @@ def recover_project(root, data, info, args):
         item = dict(id=run["id"], task=run["task"], state=run["state"], stage=run.get("stage"),
                     column=cards.get(run.get("cardId"), {}).get("column"), pending=run.get("pending"),
                     reviewOf=run.get("reviewOf"))
+        if run.get("copiedPaths"):
+            item["copiedPaths"] = run["copiedPaths"]
+        if run.get("stashKept"):
+            item["stashKept"] = run["stashKept"]
         match = next((active for active in view["active"] if active["run"] == run["id"]), None)
         if match:
             item.update(live=match.get("live"), stalled=match.get("stalled"), verdict=match.get("verdict"))
@@ -1289,6 +1401,9 @@ def parse():
     start.add_argument("--scope", action="append", help="允许修改的相对文件或目录，可重复")
     start.add_argument("--gate", choices=["git", "http", "browser"],
                        help="所需验收证据类型，不代表 PMO 自行执行探针")
+    start.add_argument("--copy", action="store_true",
+                       help="scope 与根检出未提交改动重叠时降级：按根检出工作区当前内容复制进任务树并记录 copiedPaths，"
+                            "集成时校验 sha256 并 stash/pop；仅首次派工可用")
     card = commands.add_parser("card", aliases=["intake"],
                                help="先在主看板建 To do 卡并登记任务，不建 worktree、不依赖 workspace")
     card.add_argument("--task", required=True, help="功能.任务 编号，如 F001.T01")
@@ -1326,6 +1441,8 @@ def parse():
             action.add_argument("--agent")
         if verb == "rework":
             action.add_argument("--resolution")
+        if verb in ("review", "continue", "rework"):
+            action.add_argument("--copy", action="store_true", help=argparse.SUPPRESS)  # 仅供 reserve 给出明确拒绝
         if verb in ("finish", "reject"):
             action.add_argument("--head", required=True)
             action.add_argument("--evidence", required=True)
