@@ -14,6 +14,8 @@ card（intake）——先建卡、不建 worktree、不依赖 Herdr Workspace：
 
 start：登记任务、预留工作树与主卡并派工；同一 task 重复 start 幂等返回已有 Run。
 其余命令均以 --run 指定 Run；status 只读，finish/reject/cancel 结算，rebase 为外部仓重锚恢复路径。
+写锁：所有写命令（含 sync）在 validate_index 之后调用 ensure_writer；索引顶 controlThread 记录持有线程与租约，
+另一 PMO 线程在租约有效期内写入会被拒绝；status 只读输出 controlThread。
 """
 
 import argparse
@@ -22,6 +24,7 @@ import datetime
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -34,6 +37,9 @@ import native
 from native import alma, command, current_time, get, git, matching_workspace, require, unique
 
 SCHEMA = 3
+# 项目级 PMO 写锁（Project Writer Lease）：同一项目同一时刻只允许一个 @pmo 会话写入。
+# 可用 env ALMA_PMO_LEASE_SECONDS 覆盖（便于测试）。
+LEASE_SECONDS = 1800
 CLOSED = {"accepted", "rejected", "superseded", "cancelled", "failed"}
 STOPPED = {"idle", "done", "sleeping", "archived", "shell_only"}
 
@@ -56,6 +62,69 @@ def locked(root):
         yield
     finally:
         os.close(descriptor)
+
+
+def lease_seconds():
+    try:
+        value = int(os.environ.get("ALMA_PMO_LEASE_SECONDS") or LEASE_SECONDS)
+    except ValueError:
+        value = 0
+    return value if value > 0 else LEASE_SECONDS
+
+
+def _lease_time(value):
+    """ISO 时间 → aware datetime；无法解析返回 None（按无主处理）。"""
+    try:
+        moment = datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return moment.replace(tzinfo=datetime.timezone.utc) if moment.tzinfo is None else moment
+
+
+def lease_record(thread_id, acquired_at, now=None):
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    return dict(threadId=thread_id, acquiredAt=acquired_at, leaseUntil=(
+        now + datetime.timedelta(seconds=lease_seconds())).isoformat(timespec="seconds"),
+        updatedAt=now.isoformat(timespec="seconds"))
+
+
+def _holder(data, now):
+    """当前有效持锁记录；无字段/字段损坏/已过期 → None。"""
+    control = data.get("controlThread")
+    if not isinstance(control, dict) or not control.get("threadId") or not control.get("leaseUntil"):
+        return None
+    until = _lease_time(control["leaseUntil"])
+    return control if until and until > now else None
+
+
+def ensure_writer(data):
+    """写命令前调用：确认当前线程（ALMA_THREAD_ID）持有或接管项目写锁，否则 ValueError。"""
+    mine = os.environ.get("ALMA_THREAD_ID")
+    require(mine, "缺少 ALMA_THREAD_ID，无法确认写入会话")
+    now = datetime.datetime.now(datetime.timezone.utc)
+    holder = _holder(data, now)
+    if holder and holder["threadId"] != mine:
+        remaining = max(1, math.ceil((_lease_time(holder["leaseUntil"]) - now).total_seconds()))
+        raise ValueError("项目正由另一 PMO 会话写入：线程 %s 持有写锁，剩余约 %d 秒（leaseUntil %s）；"
+                         "请等其完成或租约过期后重试，status 可查看 controlThread"
+                         % (holder["threadId"], remaining, holder["leaseUntil"]))
+    acquired = (holder.get("acquiredAt") if holder else None) or now.isoformat(timespec="seconds")
+    data["controlThread"] = lease_record(mine, acquired, now)
+    return data["controlThread"]
+
+
+def lease_state(data):
+    """status 用：只读视图，不改索引。"""
+    control = data.get("controlThread")
+    now = datetime.datetime.now(datetime.timezone.utc)
+    mine = os.environ.get("ALMA_THREAD_ID")
+    if not isinstance(control, dict) or not control.get("threadId") or not control.get("leaseUntil"):
+        return dict(threadId=None, leaseUntil=None, active=False, mine=False)
+    view = dict(threadId=control["threadId"], leaseUntil=control["leaseUntil"],
+                active=_holder(data, now) is not None, mine=bool(mine) and control["threadId"] == mine)
+    if not view["active"]:
+        view["expired"] = True
+    return view
 
 
 def valid_key(value):
@@ -121,7 +190,8 @@ def initialize(root, args):
             require(not any(folder.iterdir()), "此目录已有其他项目数据")
             data = dict(schema=SCHEMA, name=args.name, root=str(root),
                         repos={key: {"dir": root.name + "-" + key} for key in repos},
-                        runs=[], tasks={}, projectId=None, boardId=None, createdBy=os.getenv("ALMA_THREAD_ID"))
+                        runs=[], tasks={}, projectId=None, boardId=None, createdBy=os.getenv("ALMA_THREAD_ID"),
+                        controlThread=lease_record(os.getenv("ALMA_THREAD_ID"), current_time()))
             save(root, data)
         project = unique([item for item in get("workspaces") if item.get("path") == str(root)], "项目")
         if not project:
@@ -1044,7 +1114,7 @@ def inspect_project(root, data, info, args):
                 tasks=len(data["tasks"]),
                 deliveries=sum(1 for task in data["tasks"].values()
                                if task.get("current") and run_by_id(data, task["current"])["state"] == "accepted"),
-                active=active, history=history, errors=errors)
+                controlThread=lease_state(data), active=active, history=history, errors=errors)
 
 
 def parse():
@@ -1129,9 +1199,13 @@ def main():
         if args.action in ("status", "sync"):
             if args.action == "sync" and (args.reopen or args.remind):
                 require(args.run and not args.team and not args.task, "单独指定 --run 后核实恢复")
+                ensure_writer(data)
                 return repair_card(root, data, args)
             require(not getattr(args, "team", None) or args.run, "绑定团队需指定 --run")
+            if args.action == "sync":
+                ensure_writer(data)  # sync 会写回 session/signal/team，属于写命令
             return inspect_project(root, data, info, args)
+        ensure_writer(data)
         if args.action == "rebase":
             return rebase_run(root, data, args)
         if args.action == "card":
