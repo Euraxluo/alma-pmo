@@ -28,9 +28,6 @@ class DryRunCase(IntakeMixin, unittest.TestCase):
         return (index.read_bytes(), sorted(str(p) for p in (self.root / ".worktrees").rglob("*"))
                 if (self.root / ".worktrees").exists() else [], len(self.board.cards))
 
-    def dry(self, action, *extra):
-        self.run_main([action, "--dry-run"] + ARGS[1:] + list(extra))
-
     def test_start_dry_run_writes_nothing(self):
         before = self.snapshot()
         report = self.run_main(["start", "--dry-run"] + ARGS)
@@ -192,6 +189,46 @@ class GuardCase(IntakeMixin, unittest.TestCase):
             self.start()
         self.assertEqual(len(self.read()["runs"]), 1)
         self.assertEqual(len(self.reserved()), 1)
+
+    def test_dry_run_after_guard_block_is_read_only(self):
+        """R0027 退回项：守卫拦下后（stage=reserved）同参数 start --dry-run 只能描述现场，不得再进 launch 建树。"""
+        with self.assertRaisesRegex(ValueError, "守卫拦截"):
+            self.start()
+        index = self.root / ".alma/project-runtime.json"
+        before = index.read_bytes()
+        self.added.clear()
+        calls = len(self.board.calls)
+        report = self.run_main(["start", "--dry-run", "--task", "F001.T01", "--repo", "skill", "--title", "守卫 Guard",
+                                "--brief", "需求", "--scope", "scripts"])
+        self.assertEqual(self.added, [])  # git worktree add 零调用
+        self.assertEqual(index.read_bytes(), before)  # runtime.json 字节不变
+        self.assertEqual(len(self.board.calls), calls)
+        self.assertEqual(len(self.read()["runs"]), 1)
+        self.assertFalse((self.root / ".worktrees").exists())
+        self.assertTrue(report["dryRun"])
+        self.assertTrue(report["readOnly"])
+        self.assertEqual((report["existingRun"], report["stage"], report["state"]), ("R0001", "reserved", "reserved"))
+        self.assertFalse(report["estimatedRunId"])
+        self.assertEqual((report["worktree"], report["branch"]), (str(self.root / ".worktrees/skill/R0001"),
+                                                                   "task/F001.T01/R0001"))
+        self.assertEqual(report["treeState"], "absent")
+        self.assertTrue(report["worktreeWouldBeCreated"])
+        self.assertIn("scopeCheck", report)
+        self.assertIn("lease", report)
+        # 请求冲突（brief 不同）仍被拒且不写
+        with self.assertRaisesRegex(ValueError, "请求冲突"):
+            self.run_main(["start", "--dry-run", "--task", "F001.T01", "--repo", "skill", "--title", "守卫 Guard",
+                           "--brief", "另一个说明", "--scope", "scripts"])
+        self.assertEqual(self.added, [])
+
+    def test_main_refuses_to_launch_on_dry_run(self):
+        """兜底：reserve 若未返回 "dry"，main() 也不得进入 launch。"""
+        run = dict(id="R0001", state="reserved", stage="reserved", cardId=None)
+        self.mock("project.reserve", lambda root, data, args, info: (run, True))
+        self.mock("project.launch", lambda root, data, run: self.fail("launch must not run in dry-run"))
+        with mock.patch.object(sys, "argv", ["project.py", "--path", str(self.root), "start", "--dry-run"] + ARGS):
+            with self.assertRaisesRegex(ValueError, "dry-run 内部状态异常"):
+                project.main()
 
     def test_non_guard_worktree_error_passes_through(self):
         self.failure = "fatal: invalid reference: deadbeef"

@@ -830,6 +830,45 @@ def worker_message(data, run):
         receipt ]))
 
 
+def lease_view(data):
+    """dry-run 报告的租约段：只读，不 ensure_writer、不改 controlThread。"""
+    holder, mine = _holder(data, datetime.datetime.now(datetime.timezone.utc)), os.environ.get("ALMA_THREAD_ID")
+    return dict(free=holder is None, mine=bool(holder) and holder["threadId"] == mine,
+                holder=holder["threadId"] if holder else None)
+
+
+def existing_dry_report(data, run, args):
+    """已有同编号任务（Run 已预留/已在跑）时的 start --dry-run：只描述现场，绝不进 launch、不建树。
+    幂等语义与真实 start 一致——同参数重试 start 续接的就是这个 Run。"""
+    tree, repo = Path(run["worktree"]), Path(run["repo"])
+    try:
+        tree_state = "exists" if tree.exists() else "absent"
+        hits = check_scope_dirty(data, data["tasks"][run["task"]]["repo"], run["scope"], exclude_tree=tree)
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        tree_state, hits = "unknown", []
+        scope_error = str(error)
+    else:
+        scope_error = None
+    root_hits = next((h for t, h in hits if t is None), [])
+    copy = bool((run.get("copiedPaths") or {}).get("paths"))
+    return dict(dryRun=True, readOnly=True, action="start", existingRun=run["id"], estimatedRunId=False,
+                state=run["state"], stage=run["stage"], kind=run["kind"], title=run["title"],
+                cardId=run.get("cardId"), cardMode="reuse", repo=str(repo), worktree=str(tree), treeId=run["treeId"],
+                branch=run["branch"], base=run["base"], integrationBase=run["integrationBase"],
+                scope=run["scope"], gate=run["gate"], agent=run["agent"], mode=run.get("mode"),
+                executor=run.get("executor"), members=run.get("members") or [], squad=run.get("squad"),
+                treeState=tree_state, worktreeWouldBeCreated=run["stage"] == "reserved" and tree_state == "absent",
+                scopeCheck=dict(ok=not root_hits, rootHits=root_hits, siblingHits=[(t, h) for t, h in hits if t is not None],
+                                copy=copy, suggestCopy=False, blocked=False, error=scope_error),
+                workspace=dict(workspaceId=run.get("workspaceId"), folder=run.get("workspaceFolder"),
+                               wouldCreate=False),
+                target=dict(run.get("target") or {}),
+                copyPreview=preview_copy(repo, root_hits) if (copy and root_hits) else [],
+                paneId=run.get("paneId"), lease=lease_view(data),
+                nextStep=("重试同一条 start 命令续接（幂等，不建第二张卡）" if run["stage"] != "attached"
+                          else "Run 已派工在跑，用 status --run " + run["id"] + " 跟进，不要重复 start"))
+
+
 def reserve(root, data, args, info):
     """start/continue/review/rework 的预留。start --dry-run 时跑完全部只读前置后返回 (dry-run 报告, "dry")，
     不写索引、不建树、不建卡、不取租约、不调 alma 写接口。"""
@@ -883,7 +922,10 @@ def reserve(root, data, args, info):
                     (kind, agent, schedule, executor, squad, members, scope, gate) ==
                     tuple(original[field] for field in ("kind","agent","mode","executor","squad","members","scope","gate")),
                     "已有同编号任务且请求冲突，请先查看 status")
-            return run_by_id(data, task["current"]), False
+            current = run_by_id(data, task["current"])
+            if dry:  # 已有 Run（含 stage=reserved 被守卫拦下的）时 dry-run 只读描述现场，绝不能落到 launch 建树
+                return existing_dry_report(data, current, args), "dry"
+            return current, False
     require(args.brief.strip(), "任务说明不可为空")
     require(executor != "legion" or kind == "test", "Legion 暂只允许本机只读任务，产品写入请用 direct 或 Swarm")
     if squad:
@@ -960,7 +1002,6 @@ def reserve(root, data, args, info):
     if dry:
         # 只读预览：在全部只读前置（intake 一致性、scope 格式与脏路径、兄弟树、主卡冲突、workspace）之后返回，
         # 不写索引、不建树、不建卡、不取租约、不调 alma 写接口
-        holder, mine = _holder(data, datetime.datetime.now(datetime.timezone.utc)), os.environ.get("ALMA_THREAD_ID")
         return dict(dryRun=True, readOnly=True, action="start", task=name, kind=kind, title=title, repo=str(repo),
                     cardMode="reuse" if intake else "create", cardId=task.get("cardId") if intake else None,
                     cardTitle=title if intake else None,
@@ -973,8 +1014,7 @@ def reserve(root, data, args, info):
                     target=dict(workspaceId=workspace, workspaceFolder=str(repo), cwd=str(tree)),
                     gate=gate, agent=agent, mode=schedule, executor=executor, members=members, squad=squad,
                     copyPreview=preview_copy(repo, root_hits) if (copy and root_hits) else [],
-                    lease=dict(free=holder is None, mine=bool(holder) and holder["threadId"] == mine,
-                               holder=holder["threadId"] if holder else None)), "dry"
+                    lease=lease_view(data)), "dry"
     run = dict(id=ident, task=name, title=title, action=args.action, brief=args.brief, kind=kind,
                agent=agent, state="reserved", stage="reserved", mode=schedule, executor=executor,
                members=members, squad=squad, scope=scope, gate=gate, writer=kind not in ("test", "review"),
@@ -1017,6 +1057,8 @@ def reserve(root, data, args, info):
     return run, True
 
 
+# 经验匹配：herdr 守卫拦截 worktree add 的典型报错词。范围偏宽——含这些词的普通 git 错误也可能被包装成守卫说明
+# （原文完整保留在说明里，仍可按 git 错误处理）；漏判时守卫报错按原样透传。
 GUARD_HINT = re.compile(r"herdr|guard|protected|refus", re.I)
 
 
@@ -1833,6 +1875,8 @@ def main():
             run, new = reserve(root, data, args, info)
             if new == "dry":
                 return run
+            if dry:  # 兜底：任何 --dry-run 都不得进入 launch（launch 会 git worktree add / board run）
+                raise ValueError("dry-run 内部状态异常：未取得只读报告，已中止，未执行任何写操作")
             if not new and (run["state"] in CLOSED or run["stage"] == "attached"):
                 return dict(existingRun=run["id"], state=run["state"], card=run.get("cardId"))
             return launch(root, data, run)
