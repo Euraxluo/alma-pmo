@@ -287,12 +287,88 @@ def _hits(paths, scope):
                   if any(path == prefix or path.startswith(prefix + "/") for prefix in scope))
 
 
-def check_scope_dirty(data, alias, scope):
-    """scope 与根检出未提交改动（含 ignored）重叠的路径。scope 为空跳过。"""
+def sibling_trees(data, alias, repo):
+    """同一 common-dir 下的其他 worktree（含用户自建的），排除根检出。用于 scope∩dirty 多树扫。"""
+    out = git(repo, "worktree", "list", "--porcelain", raw=True)
+    trees = [line[9:] for line in out.splitlines() if line.startswith("worktree ")]
+    return [Path(t) for t in trees if t != str(repo) and Path(t).is_dir()]
+
+
+def check_scope_dirty(data, alias, scope, exclude_tree=None):
+    """scope 与根检出未提交改动（含 ignored）重叠的路径。scope 为空跳过。
+    多树：同 common-dir 的其他 worktree 也扫，返回 [(tree, [paths])]；根检出在首位（tree=None）。"""
     if not scope:
         return []
     repo = repo_path(Path(data["root"]), data, alias)
-    return _hits(dirty_paths(repo) | ignored_paths(repo), scope)
+    result = [(None, _hits(dirty_paths(repo) | ignored_paths(repo), scope))]
+    for tree in sibling_trees(data, alias, repo):
+        if exclude_tree and str(tree) == str(exclude_tree):
+            continue  # 本轮任务树的干净由 check_scope 负责
+        try:
+            hits = _hits(dirty_paths(tree) | ignored_paths(tree), scope)
+        except (ValueError, OSError, subprocess.SubprocessError):
+            continue
+        if hits:
+            result.append((str(tree), hits))
+    return [(t, h) for t, h in result if h]
+
+
+def rebase_run(root, data, args):
+    """把任务树重锚到根检出当前 HEAD（用户在外部仓上自行 commit 后的恢复路径）。单阶段、前置严格、冲突即 abort。"""
+    run = run_by_id(data, args.run)
+    task = current_run(data, run)
+    require(run["writer"] and not run.get("reviewOf"), "只能 rebase 实现 Run")
+    require(run["stage"] == "attached" and run["state"] == "running" and not run.get("pending"), "Run 当前状态不能 rebase")
+    require(not any(item.get("reviewOf") == run["id"] and item["state"] not in CLOSED for item in data["runs"]),
+            "先 cancel 活动评审再 rebase")
+    repo = repo_path(root, data, task["repo"])
+    record = data["repos"][task["repo"]]
+    require(record.get("external"), "rebase 仅用于外部仓")
+    # 原执行必须已停（比 cancel 严格：不走两阶段中断）
+    card = checked_card(data, run)
+    live, session = native.observe(run, card, native.workspaces())
+    require(live in STOPPED, "原执行仍在运行，请先 cancel 或等它停止")
+    new_head = git(repo, "rev-parse", "HEAD")
+    require(git(repo, "branch", "--show-current") == record.get("branch"), "根检出已切分支，rebase 无法确定目标")
+    old_anchor, old_base = record["integratedHead"], run["base"]
+    require(new_head != old_anchor, "锚点未漂移，无需 rebase")
+    # 快照：abort 后四项全等校验
+    tree = Path(run["worktree"])
+    before = (git(tree, "rev-parse", "HEAD"), git(tree, "branch", "--show-current"),
+              git(tree, "status", "--porcelain", "-uall", raw=True), git(tree, "diff", raw=True))
+    gitdir_before = sorted(p.name for p in Path(git(tree, "rev-parse", "--git-dir")).iterdir())
+    # 新锚点上不能有 scope 内的脏改动，否则 rebase 完也 ff 不了
+    overlap = _hits(dirty_paths(repo) | ignored_paths(repo), run["scope"])
+    require(not overlap, "根检出 scope 内有未提交改动，rebase 后仍无法集成，请用户先提交/暂存: " + ", ".join(overlap[:5]))
+    try:
+        git(tree, "rebase", "--onto", new_head, run["integrationBase"])
+    except ValueError:
+        # 冲突文件从 git status 的 UU/AA/DU/UD 取（CONFLICT 行在 stdout，native.command 只收 stderr）
+        conflict_files = sorted(l[3:] for l in git(tree, "status", "--porcelain", raw=True).splitlines()
+                                if l[:2] in ("UU", "AA", "DU", "UD", "AU", "UA", "DD"))
+        # 冲突 → abort → 校验回原状 → 报冲突文件；绝不留 in-progress 现场让 check_tree 失明
+        try:
+            git(tree, "rebase", "--abort")
+        except ValueError:
+            raise ValueError("rebase 冲突且 abort 失败，请手动: git -C " + str(tree) + " rebase --abort | 冲突: "
+                             + ", ".join(conflict_files or ["?"])) from None
+        after = (git(tree, "rev-parse", "HEAD"), git(tree, "branch", "--show-current"),
+                 git(tree, "status", "--porcelain", "-uall", raw=True), git(tree, "diff", raw=True))
+        gitdir_after = sorted(p.name for p in Path(git(tree, "rev-parse", "--git-dir")).iterdir())
+        require(after == before and gitdir_after == gitdir_before, "abort 后未回到原状，请人工核对: " + str(tree))
+        raise ValueError("rebase 冲突已撤回，任务树原状保留；冲突文件: " + ", ".join(conflict_files[:8])
+                         + " — 请 rework 解决后重试") from None
+    # 成功：重锚 + 作废旧回执 + 强制重 review。base/integrationBase 是锚点（用户 HEAD），不是任务 HEAD
+    new_head_after = git(tree, "rev-parse", "HEAD")
+    git(tree, "merge-base", "--is-ancestor", new_head, new_head_after)  # 任务提交必须在新锚点之上
+    run.setdefault("rebased", []).append(dict(fromAnchor=old_anchor, toAnchor=new_head,
+                                              fromBase=old_base, taskHead=new_head_after, at=current_time()))
+    for key in ("receipt", "head", "reopenedAt", "remindedAt", "interruptSent"):
+        run.pop(key, None)
+    run.update(base=new_head, integrationBase=new_head, state="running", stage="attached")
+    record["integratedHead"] = new_head
+    save(root, data)
+    return dict(run=run["id"], rebased=True, anchor=new_head, taskHead=new_head_after, requiresReview=True, card=run.get("cardId"))
 
 
 def check_scope(run, head):
@@ -410,11 +486,15 @@ def reserve(root, data, args, info):
         require(not native.local_squad(data, squad, members).get("activeOp"), "小队已有活动 Operation，禁止重派")
     verify_roots(data)
     repo = repo_path(root, data, key)
+    sibling_hits = []
     if not parent:
         # 只在首次派工时查；continue/rework/review 不查（它们不碰根检出，留给 finish --integrate 重查）
-        overlap = check_scope_dirty(data, key, scope)
-        require(not overlap, "--scope 与根检出未提交改动重叠，请缩小范围或先提交/暂存"
-                "（如需 PMO 接手未提交改动，请先 commit 后用 rebase 重锚）: " + ", ".join(overlap[:5]))
+        # 根检出命中 → 拒绝；其他同 common-dir 树命中 → 不拒但写进 run，status 时作为 errors 提示
+        hits = check_scope_dirty(data, key, scope)
+        root_hits = next((h for t, h in hits if t is None), [])
+        sibling_hits = [(t, h) for t, h in hits if t is not None]
+        require(not root_hits, "--scope 与根检出未提交改动重叠，请缩小范围或先提交/暂存"
+                "（如需 PMO 接手未提交改动，请先 commit 后用 rebase 重锚）: " + ", ".join(root_hits[:5]))
     base = git(repo, "rev-parse", "HEAD")
     integration_base = base
     ident = "R%04d" % (len(data["runs"]) + 1)
@@ -474,6 +554,8 @@ def reserve(root, data, args, info):
                groupName=data["name"] + " · " + feature, threadId=os.environ["ALMA_THREAD_ID"],
                started=current_time(), target=dict(workspaceId=workspace, workspaceFolder=str(repo), cwd=str(tree)),
                executionContext=dict(kind="alma-thread", threadId=os.environ["ALMA_THREAD_ID"], workspaceId=workspace))
+    if sibling_hits:
+        run["siblingDirty"] = sibling_hits
     if parent:
         run["previous"] = parent["id"]
         if kind == "review":
@@ -715,9 +797,10 @@ def close_run(root, data, args):
                 git(run["repo"], "merge-base", "--is-ancestor", anchor, head)
             else:
                 # ff 前最后一道：reserve 到 finish 可能隔数小时，用户可能新增了 scope 内的改动
-                overlap = check_scope_dirty(data, data["tasks"][run["task"]]["repo"], run["scope"])
-                require(not overlap, "快进前发现根检出 scope 内有未提交改动，请用户先提交或暂存后重试 finish: "
-                        + ", ".join(overlap[:5]))
+                hits = check_scope_dirty(data, data["tasks"][run["task"]]["repo"], run["scope"])
+                root_hits = next((h for t, h in hits if t is None), [])
+                require(not root_hits, "快进前发现根检出 scope 内有未提交改动，请用户先提交或暂存后重试 finish: "
+                        + ", ".join(root_hits[:5]))
     run["pending"] = pending
     save(root, data)
     try:
@@ -805,6 +888,9 @@ def inspect_project(root, data, info, args):
                     errors.append([run["id"], "历史会话不可核实，保留冻结结果，禁止冒充恢复"])
                 continue
             active.append(summary)
+            for tree_path, paths in run.get("siblingDirty", []):
+                errors.append([run["id"], "同仓其他树有 scope 内未提交改动，集成后该树 merge 会冲突: "
+                               + tree_path + " → " + ", ".join(paths[:3])])
             if run.get("pending") or run["stage"] != "attached":
                 summary["checkpoint"] = run.get("pending", {}).get("outcome", run["stage"])
                 errors.append([run["id"], "操作中断：核实现场后用原命令恢复，不可再次派工"])
@@ -888,6 +974,8 @@ def parse():
             repair = view.add_mutually_exclusive_group()
             repair.add_argument("--reopen", action="store_true", help="核实已停原会话真实回执后恢复 Review")
             repair.add_argument("--remind", action="store_true", help="续原卡补证一次，不重新启动")
+    reb = commands.add_parser("rebase")
+    reb.add_argument("--run", required=True)
     for verb in ("review", "continue", "rework", "finish", "reject", "cancel"):
         action = commands.add_parser(verb)
         action.add_argument("--run", required=True)
@@ -926,6 +1014,8 @@ def main():
                 return repair_card(root, data, args)
             require(not getattr(args, "team", None) or args.run, "绑定团队需指定 --run")
             return inspect_project(root, data, info, args)
+        if args.action == "rebase":
+            return rebase_run(root, data, args)
         if args.action in ("start", "continue", "review", "rework"):
             run, new = reserve(root, data, args, info)
             if not new and (run["state"] in CLOSED or run["stage"] == "attached"):

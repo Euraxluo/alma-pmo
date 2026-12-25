@@ -68,6 +68,7 @@ rework --run R0001 --brief "按退回项修正，提交新版本，重新实测"
 review --run R0004 --brief "按新候选重新独立验证原要求和退回项"
 finish --run R0005 --head <完整新SHA> --evidence "独立评审和证据契约通过"
 finish --run R0004 --head <同一完整新SHA> --evidence "评审、证据、范围及授权" --integrate
+rebase --run R0001   # 外部仓：用户在根检出自行提交后重锚（前置：原执行已停、无活动评审、scope 内无脏）；冲突自动 abort 保留原状
 cancel --run R0006 --reason "用户取消原因"
 ~~~
 
@@ -93,7 +94,7 @@ EVIDENCE: gate=browser | result=PASS | method=alma browser | target=http://127.0
 ## 恢复、团队与边界
 
 - 执行后分段等，先 `status`，再按 Run `sync`。Doing 长时间无进展、卡停但 Agent 未完、身份不一致时先查原 Pane，不能因 idle 就完成。发生中断只重试完全相同管理命令；出现待确认的外部操作先查原卡，不另派。仅原会话已停且缺回执可 `sync --run ID --remind` 补证一次；卡被提前移到 Done 或 Doing 停滞时，核实原会话回执后 `sync --run ID --reopen` 只恢复 Review，不算通过。普通追问不另建 Run。
-- 评审失败先 reject 评审 Run，再 rework 原实现 Run，保留原 SHA，禁止用新业务编号躲避。连续三次失败先阻塞，分析新策略再 rework 加 `--resolution`。评审成功先 finish 评审，再以固定 SHA 按授权快进登记的集成分支。无回执、证据不合规、未验收、失败、被替代、取消、部分仓通过都不等于功能交付。取消先处理关联评审；`cancelPending` 不是已取消，先核实实际停止再重试 cancel；保留未提交变更和树。
+- 评审失败先 reject 评审 Run，再 rework 原实现 Run，保留原 SHA，禁止用新业务编号躲避。连续三次失败先阻塞，分析新策略再 rework 加 `--resolution`。评审成功先 finish 评审，再以固定 SHA 按授权快进登记的集成分支。外部仓 `rebase --run` 重锚后候选 SHA 已变，旧回执作废，必须重新 `review`。`finish --integrate` 前会再查一次 scope∩dirty（含 ignored 与同仓其他树），根检出命中则拒绝且 pending 自动撤回，可直接重试。无回执、证据不合规、未验收、失败、被替代、取消、部分仓通过都不等于功能交付。取消先处理关联评审；`cancelPending` 不是已取消，先核实实际停止再重试 cancel；保留未提交变更和树。
 - 归档回读不等于恢复成功。live、已归档、仅 shell、离线、丢失与冲突分开。只剩缓存不能冒充原会话，不能强制改 Session 标识或使用他人的 Pane。
 - `--mode single|parallel` 是调度；`--executor direct|swarm|legion` 是执行方式，默认 direct。一个 Run 只用一种。Lead 只协调，不重复启动。Subagent 只向父调用回报。团队由卡片里的唯一协调会话使用原生技能派发，必须在回收会话前 `sync --run ID --team <真实 sw_ 或 op_ ID>`；Swarm Message Board、Legion Operation Board 不是 Kanban。
 - Swarm 加 `--executor swarm --members author,scout`，成员使用本任务 cwd，最多首位成员按允许范围写入。成员逐一发 `@coordinator [done]` 验证结果，协调者最后结算。写入仍需独立评审。Legion 仅 `--kind test --executor legion --squad sq_实际值 --members 名称1,名称2`；显式本机任务，先查实际 Base、目录、成员，不能 auto 或远端回退；不得代用户确认，不得用手动 stop 冒充 won。缺实际成员、报告、轮次或 debrief 不得结单。
