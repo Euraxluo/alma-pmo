@@ -1,6 +1,7 @@
 """alma-pmo V3 · 项目运行时脚本（由 @pmo 在 Alma 工具调用内执行）。
 
-命令：init / card（别名 intake）/ start / status / sync / review / continue / rework / rebase / finish / reject / cancel
+命令：init / card（别名 intake）/ start / status / sync / review / continue / rework / rebase / finish / reject / cancel /
+migrate-board（把旧看板仍存在的卡复制到主看板 todo 列，不改旧板）
 
 card（intake）——先建卡、不建 worktree、不依赖 Herdr Workspace：
     project.py --path <项目根> card --task F001.T01 --repo <alias> --title "<标题>" --brief "<需求>"
@@ -176,8 +177,10 @@ def initialize(root, args):
     repos = parse_repos(args.repos)
     index = root / ".alma/project-runtime.json"
     require(not index.is_symlink(), "项目索引不能是链接")
+    # 已有索引时保持现有行为：不改写 boardId/projectId。无索引时允许 .alma、.worktrees 与索引备份存在。
+    allowed = {".alma", ".worktrees"}
     if root.exists() and not index.exists():
-        require(all(child.name == ".alma" for child in root.iterdir()), "仅初始化全新项目，目标目录已有内容")
+        require(all(child.name in allowed for child in root.iterdir()), "仅初始化全新项目，目标目录已有内容")
     folder = root / ".alma"
     require(not folder.is_symlink(), "项目元数据目录不能是链接")
     folder.mkdir(parents=True, exist_ok=True)
@@ -187,7 +190,8 @@ def initialize(root, args):
             require(data["schema"] == SCHEMA, "旧项目只读，不升级或覆盖")
             require(data["name"] == args.name and sorted(repos) == sorted(data["repos"]), "名称或仓库集合与原项目不匹配")
         else:
-            require(not any(folder.iterdir()), "此目录已有其他项目数据")
+            require(all(child.name.startswith("project-runtime.json") for child in folder.iterdir()),
+                    "此目录已有其他项目数据")
             data = dict(schema=SCHEMA, name=args.name, root=str(root),
                         repos={key: {"dir": root.name + "-" + key} for key in repos},
                         runs=[], tasks={}, projectId=None, boardId=None, createdBy=os.getenv("ALMA_THREAD_ID"),
@@ -336,6 +340,31 @@ def prepare_workspace(root, data, key, agent):
     record["workspaceLabel"] = workspace.get("label") or workspace.get("name")
     save(root, data)
     return record["workspaceId"]
+
+
+def migrate_board(root, data, args, info):
+    """migrate-board --from <旧boardId>：只复制、不删除。旧看板仍存在的卡按 title/body/cwd 复制到主看板 todo 列；
+    主看板已有同标题卡则跳过。不登记到 data["tasks"]（后续用 card/start --card 登记）。"""
+    source = args.source
+    require(re.fullmatch(r"b_[\w-]+", source) and source != data["boardId"], "旧看板 ID 无效或与当前主看板相同")
+    old = get("boards/" + source)
+    require(old["board"]["id"] == source, "旧看板 ID 不匹配")
+    titles = {card["title"] for card in info["cards"]}
+    migrated, skipped = [], []
+    for card in old["cards"]:
+        if not (card.get("title") or "").strip():
+            continue
+        if card["title"] in titles:
+            skipped.append(dict(id=card["id"], title=card["title"]))
+            continue
+        alma("board", "add", data["boardId"], card["title"], "--body", card.get("body") or "",
+             *(["--cwd", card["cwd"]] if card.get("cwd") else []))
+        created = unique([item for item in board(data)["cards"] if item["title"] == card["title"]], card["title"])
+        require(created and created["column"] == "todo" and created.get("cwd", card.get("cwd")) == card.get("cwd"),
+                "建卡请求未确认，请先对账看板，避免重复建卡: " + card["title"])
+        titles.add(card["title"])
+        migrated.append(dict(id=created["id"], source=card["id"], title=card["title"], cwd=created["cwd"]))
+    return dict(board=data["boardId"], source=source, migrated=migrated, skipped=skipped)
 
 
 def get_card(card_id):
@@ -1160,6 +1189,8 @@ def parse():
             repair = view.add_mutually_exclusive_group()
             repair.add_argument("--reopen", action="store_true", help="核实已停原会话真实回执后恢复 Review")
             repair.add_argument("--remind", action="store_true", help="续原卡补证一次，不重新启动")
+    migrate = commands.add_parser("migrate-board", help="把旧看板仍存在的卡复制到主看板 todo 列（只复制，不改旧板）")
+    migrate.add_argument("--from", required=True, dest="source", help="旧看板 ID，如 b_xxx")
     reb = commands.add_parser("rebase")
     reb.add_argument("--run", required=True)
     for verb in ("review", "continue", "rework", "finish", "reject", "cancel"):
@@ -1210,6 +1241,8 @@ def main():
             return rebase_run(root, data, args)
         if args.action == "card":
             return card_project(root, data, args, info)
+        if args.action == "migrate-board":
+            return migrate_board(root, data, args, info)
         if args.action in ("start", "continue", "review", "rework"):
             run, new = reserve(root, data, args, info)
             if not new and (run["state"] in CLOSED or run["stage"] == "attached"):

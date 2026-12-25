@@ -97,8 +97,21 @@ def workspaces():
 
 
 def matching_workspace(repo):
-    return unique([space for space in workspaces() if space.get("folder")
-                   and Path(space["folder"]).expanduser().resolve() == repo], str(repo))
+    """repo 自身的 workspace 精确优先；否则取 folder 为 repo 祖先目录的最深 workspace。
+    folder 为 $HOME 或 / 的 workspace（如 "~"）会匹配任意 cwd，绝不作为祖先候选。"""
+    repo = Path(repo).expanduser().resolve()
+    folders = [(space, Path(space["folder"]).expanduser().resolve())
+               for space in workspaces() if space.get("folder")]
+    exact = [space for space, folder in folders if folder == repo]
+    if exact:
+        return unique(exact, str(repo))
+    excluded = {Path.home().expanduser().resolve(), Path(repo.anchor)}
+    candidates = [(space, folder) for space, folder in folders
+                  if folder not in excluded and repo.is_relative_to(folder)]
+    if not candidates:
+        return None
+    deepest = max(len(folder.parts) for _, folder in candidates)
+    return unique([space for space, folder in candidates if len(folder.parts) == deepest], str(repo))
 
 
 def chat_for(spaces, pane):
