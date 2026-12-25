@@ -35,6 +35,13 @@ bind：把一个已在运行的 herdr chat 登记为某任务（intake 卡）的
     · 卡没有原生 chat 关联（Alma 无 attach 接口）：只 board edit 对齐卡的 cwd/workspace/agent 并追加 Run；后续 status/sync 按 pane 直接读 herdr。
     · 回执 Run ID 以 bind 返回值为准；执行者停工后 sync --run ID --reopen 进 Review，再照常 review/finish。
 
+--dry-run（card / start，只读预览，普通终端可用，豁免 require_pmo）：
+    start 跑完全部只读前置后返回 dryRun 报告（将复用/新建的卡、预估 Run ID、工作树、分支、base/integrationBase、
+    scope 检查与是否建议 --copy、--copy 将复制的路径+sha256、workspace 目标、gate、agent、租约）；
+    card 返回将建卡标题、卡体前 5 节与同编号卡冲突。不写索引、不建树、不建卡、不取租约、不调 alma 写接口。
+worktree 守卫：launch 的 git worktree add 报错含 herdr/guard/protected/refus 时，说明这是 herdr 守卫拦截而非 git 错误，
+给出三条解除路径（herdr 允许 / 手工建树后重试 start / bind 已运行 chat），stage=reserved 保留；其他 git 错误原样透传。
+
 recover（`recover --project` 等价）：机器重启/会话丢失后只读找回现场。先 status 再 sync 原卡，不重复派工：
 不 save、不改索引、不建 worktree、不派工、不 acquire/release 租约。输出 project/board/root、controlThread（mine/expired）、
 counts、cards、活跃 runs 与 nextSteps（0 卡→先 card；pending 或 stage != attached→核实现场后用原命令重试；
@@ -389,14 +396,23 @@ def card_project(root, data, args, info):
     valid_title(args.title)
     title = prefix + " " + args.title.strip()
     reused = bool(args.card)
+    dry = bool(getattr(args, "dry_run", False))
     if args.card:
         card = get_card(args.card)
         require(card["boardId"] == data["boardId"], "指定卡片不在本看板")
         require(card["column"] == "todo", "指定卡片不在 todo 列，不能登记为待派工交付卡")
         require(all(item["id"] == card["id"] for item in existing), "看板已有同编号主卡，不能再用 --card 登记另一张")
     else:
-        require(not existing, "看板已有同编号主卡: " + ", ".join(item["id"] for item in existing))
+        if not dry:
+            require(not existing, "看板已有同编号主卡: " + ", ".join(item["id"] for item in existing))
         body = card_body(name, title, args.brief, accept, str(repo), scope, gate)
+        if dry:
+            # 只读预览：不建卡、不写索引。同名/同编号冲突只报告不拒绝，由调用方决定。
+            return dict(dryRun=True, readOnly=True, action="card", task=name, title=title, repo=str(repo),
+                        wouldCreate=not existing, conflict=[dict(id=item["id"], title=item["title"]) for item in existing],
+                        registered=False, cardId=args.card, column="todo", runs=len(data["runs"]),
+                        gate=gate, accept=accept, scope=scope, kind=args.kind or "implement", mode=args.mode or "single",
+                        preview=body.split("\n" + RUN_SECTION)[0])
         alma("board", "add", data["boardId"], title, "--body", body, "--cwd", str(repo))
         card = unique([item for item in board(data)["cards"] if item["title"] == title], name)
         require(card and not card.get("chat") and card["column"] == "todo" and card["cwd"] == str(repo),
@@ -424,10 +440,13 @@ def record_run(data, run):
     return body
 
 
-def prepare_workspace(root, data, key, agent):
+def prepare_workspace(root, data, key, agent, dry=False):
+    """定位/创建 Herdr Workspace，返回 workspace_id。dry=True 只读：不 alma herdr new、不写索引，不在线时返回 None。"""
     repo = repo_path(root, data, key)
     record = data["repos"][key]
     workspace = matching_workspace(repo)
+    if dry:
+        return workspace["workspace_id"] if workspace else None
     if not workspace:
         require(not record["workspaceId"], "原 Herdr Workspace 不在线，请先检查")
         alma("herdr", "new", "--new-workspace", "--cwd", str(repo), "--title",
@@ -629,6 +648,22 @@ def copy_dirty(root_repo, tree, paths):
     return copied
 
 
+def preview_copy(root_repo, paths):
+    """--dry-run 用：与 copy_dirty 同样的文件枚举规则，只算 path+sha256，不写任何文件。"""
+    items = []
+    for path in paths:
+        source = root_repo / path
+        files = sorted(source.rglob("*")) if source.is_dir() and not source.is_symlink() else [source]
+        for item in files:
+            if item.is_dir() and not item.is_symlink():
+                continue
+            if not item.exists() and not item.is_symlink():
+                continue  # 已删除的 tracked 文件：ff 不涉及工作区内容
+            content = os.readlink(item).encode() if item.is_symlink() else item.read_bytes()
+            items.append(dict(path=item.relative_to(root_repo).as_posix(), sha256=hashlib.sha256(content).hexdigest()))
+    return items
+
+
 def copied_still_dirty(run, data):
     """集成前校验 copiedPaths：根检出这些文件必须仍是未提交状态且内容与 start --copy 记录一致。
     返回 [路径]（仍脏且 sha 一致，ff 前需要 stash）；用户已提交（不再脏）的路径跳过；sha 变化则拒绝。"""
@@ -796,7 +831,10 @@ def worker_message(data, run):
 
 
 def reserve(root, data, args, info):
+    """start/continue/review/rework 的预留。start --dry-run 时跑完全部只读前置后返回 (dry-run 报告, "dry")，
+    不写索引、不建树、不建卡、不取租约、不调 alma 写接口。"""
     parent = run_by_id(data, args.run) if args.action != "start" else None
+    dry = bool(getattr(args, "dry_run", False)) and not parent
     intake = None  # 仅首次派工分支会赋值；parent 路径（review/continue/rework）必须保持 None
     if parent:
         require(not parent.get("reviewOf"), "请使用实现或测试 Run ID")
@@ -860,7 +898,7 @@ def reserve(root, data, args, info):
         hits = check_scope_dirty(data, key, scope)
         root_hits = next((h for t, h in hits if t is None), [])
         sibling_hits = [(t, h) for t, h in hits if t is not None]
-        if not (copy and root_hits):  # --copy 且重叠 → 降级放行，树建好后按根检出工作区当前内容复制
+        if not dry and not (copy and root_hits):  # --copy 且重叠 → 降级放行，树建好后按根检出工作区当前内容复制
             require(not root_hits, "--scope 与根检出未提交改动重叠，请缩小范围或先提交/暂存"
                     "（如需 PMO 接手未提交改动，请先 commit 后用 rebase 重锚）: " + ", ".join(root_hits[:5]))
     base = git(repo, "rev-parse", "HEAD")
@@ -906,7 +944,7 @@ def reserve(root, data, args, info):
     tree_id = parent["treeId"] if reuse else ident
     tree = root / ".worktrees" / key / tree_id
     branch = parent["branch"] if reuse else "task/" + name + "/" + ident
-    require(tree.resolve() == tree and (reuse or not tree.exists()), "工作树路径被占用或为链接")
+    require(tree.resolve() == tree and (reuse or dry or not tree.exists()), "工作树路径被占用或为链接")
     feature = name.split(".")[0]
     if not parent:
         if intake:
@@ -915,10 +953,28 @@ def reserve(root, data, args, info):
         else:
             require(not any(card["title"].startswith("[" + name + "]") for card in info["cards"]), "已有主卡")
         task = intake or dict(feature=feature, title=args.title, repo=key, first=ident, cardId=None, failures=0)
-    workspace = prepare_workspace(root, data, key, agent)
+    workspace = prepare_workspace(root, data, key, agent, dry=dry)
     title = "[" + name + "] " + task["title"]
     if kind == "review":
         title = "[" + name + "][review " + ident + "] " + task["title"]
+    if dry:
+        # 只读预览：在全部只读前置（intake 一致性、scope 格式与脏路径、兄弟树、主卡冲突、workspace）之后返回，
+        # 不写索引、不建树、不建卡、不取租约、不调 alma 写接口
+        holder, mine = _holder(data, datetime.datetime.now(datetime.timezone.utc)), os.environ.get("ALMA_THREAD_ID")
+        return dict(dryRun=True, readOnly=True, action="start", task=name, kind=kind, title=title, repo=str(repo),
+                    cardMode="reuse" if intake else "create", cardId=task.get("cardId") if intake else None,
+                    cardTitle=title if intake else None,
+                    runId=ident, estimatedRunId=True, worktree=str(tree), treeId=tree_id, branch=branch,
+                    base=base, integrationBase=integration_base,
+                    scopeCheck=dict(ok=not root_hits, rootHits=root_hits, siblingHits=sibling_hits, copy=copy,
+                                    suggestCopy=bool(root_hits) and not copy,
+                                    blocked=bool(root_hits) and not copy),
+                    workspace=dict(workspaceId=workspace, folder=str(repo), wouldCreate=workspace is None),
+                    target=dict(workspaceId=workspace, workspaceFolder=str(repo), cwd=str(tree)),
+                    gate=gate, agent=agent, mode=schedule, executor=executor, members=members, squad=squad,
+                    copyPreview=preview_copy(repo, root_hits) if (copy and root_hits) else [],
+                    lease=dict(free=holder is None, mine=bool(holder) and holder["threadId"] == mine,
+                               holder=holder["threadId"] if holder else None)), "dry"
     run = dict(id=ident, task=name, title=title, action=args.action, brief=args.brief, kind=kind,
                agent=agent, state="reserved", stage="reserved", mode=schedule, executor=executor,
                members=members, squad=squad, scope=scope, gate=gate, writer=kind not in ("test", "review"),
@@ -961,11 +1017,34 @@ def reserve(root, data, args, info):
     return run, True
 
 
+GUARD_HINT = re.compile(r"herdr|guard|protected|refus", re.I)
+
+
+def guard_message(run, detail):
+    return ("这是 herdr 对 worktree 的守卫拦截，不是 git 错误：git worktree add 被 herdr 拒绝（" + detail[:300] + "）。"
+            "Run " + run["id"] + " 保留在 stage=reserved（已预留、未建树、未派工），不会重复建树。解除方法三选一："
+            "1) 在 herdr 中为该 workspace（" + str(run["workspaceId"]) + "）允许 worktree add，然后重试同一条 start 命令续接；"
+            "2) 在允许的终端手工建好任务树（git -C " + run["repo"] + " worktree add -b " + run["branch"] + " "
+            + run["worktree"] + " " + run["base"] + "），重试同一 start 命令会直接复用该树；"
+            "3) 已在该任务树上运行 chat 时用 bind --task " + run["task"] + " --pane <pane> --worktree " + run["worktree"]
+            + " 登记接管。不要绕过守卫直接在根检出操作。")
+
+
+def add_task_worktree(run):
+    """git worktree add；herdr 守卫类报错转成带固定路径说明的错误，其他 git 错误原样透传。"""
+    try:
+        git(run["repo"], "worktree", "add", "-b", run["branch"], str(run["worktree"]), run["base"])
+    except ValueError as error:
+        if GUARD_HINT.search(str(error)):
+            raise ValueError(guard_message(run, str(error))) from None
+        raise
+
+
 def launch(root, data, run):
     tree = Path(run["worktree"])
     if run["stage"] == "reserved":
         if not tree.exists():
-            git(run["repo"], "worktree", "add", "-b", run["branch"], str(tree), run["base"])
+            add_task_worktree(run)
         require(check_tree(run) == run["base"], "工作树在派工前漂移")
         if run.get("copiedPaths"):
             # 树已建在 base 上，现在把根检出未提交内容盖上去；执行者在此基础上继续改并提交（提交后 check_scope 自然放行）
@@ -1643,6 +1722,10 @@ def parse():
     start.add_argument("--scope", action="append", help="允许修改的相对文件或目录，可重复")
     start.add_argument("--gate", choices=["git", "http", "browser"],
                        help="所需验收证据类型，不代表 PMO 自行执行探针")
+    start.add_argument("--dry-run", action="store_true",
+                       help="只读预览：跑完 start 的全部只读前置（intake 一致性、scope 格式与脏路径、兄弟树、workspace、租约），"
+                            "输出将复用/新建的卡、预估 Run ID、工作树、分支、基线与 --copy 将复制的路径+sha；"
+                            "不写索引、不建树、不建卡、不取租约；普通终端也可用")
     start.add_argument("--copy", action="store_true",
                        help="scope 与根检出未提交改动重叠时降级：按根检出工作区当前内容复制进任务树并记录 copiedPaths，"
                             "集成时校验 sha256 并 stash/pop；仅首次派工可用")
@@ -1658,6 +1741,8 @@ def parse():
     card.add_argument("--scope", action="append", help="允许修改的相对文件或目录，可重复；可留到 start 再给")
     card.add_argument("--gate", choices=["git", "http", "browser"], help="所需验收证据类型")
     card.add_argument("--card", help="登记已手工建好且在本看板 todo 列的原生卡 ID，不再新建")
+    card.add_argument("--dry-run", action="store_true",
+                      help="只读预览：输出将建的卡标题、卡体前 5 节与同编号卡冲突检查；不建卡、不写索引；普通终端也可用")
     bind = commands.add_parser("bind", help="把已在运行的 herdr chat 登记为任务的实现 Run（不重发任务、不建树、不 board run）")
     bind.add_argument("--task", required=True, help="已 card 登记的任务编号，如 F001.T01")
     bind.add_argument("--pane", required=True, help="该 chat 的 herdr pane id，如 hc:t123")
@@ -1706,7 +1791,8 @@ def main():
     args = parse()
     if args.action == "intake":
         args.action = "card"
-    if args.action not in ("status", "recover"):
+    dry = bool(getattr(args, "dry_run", False))  # card/start --dry-run：只读预览，与 status/recover 一样豁免 require_pmo
+    if args.action not in ("status", "recover") and not dry:
         native.require_pmo()
     root = args.path.expanduser().resolve()
     if args.action == "init":
@@ -1728,7 +1814,13 @@ def main():
             return inspect_project(root, data, info, args)
         if args.action == "recover":
             return recover_project(root, data, info, args)  # 只读：不 ensure_writer、不 save
-        ensure_writer(data)
+        if dry:  # 只读预览：不 ensure_writer（不取租约、不改控制线程归属）；他人持有有效租约时如实拒绝
+            holder = _holder(data, datetime.datetime.now(datetime.timezone.utc))
+            if holder and holder["threadId"] != os.environ.get("ALMA_THREAD_ID"):
+                raise ValueError("项目正由另一 PMO 会话写入：线程 %s 持有写锁（leaseUntil %s），dry-run 可预览，但实际 start 会被拒绝"
+                                 % (holder["threadId"], holder["leaseUntil"]))
+        else:
+            ensure_writer(data)
         if args.action == "rebase":
             return rebase_run(root, data, args)
         if args.action == "card":
@@ -1739,6 +1831,8 @@ def main():
             return migrate_board(root, data, args, info)
         if args.action in ("start", "continue", "review", "rework"):
             run, new = reserve(root, data, args, info)
+            if new == "dry":
+                return run
             if not new and (run["state"] in CLOSED or run["stage"] == "attached"):
                 return dict(existingRun=run["id"], state=run["state"], card=run.get("cardId"))
             return launch(root, data, run)

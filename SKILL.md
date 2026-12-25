@@ -62,6 +62,7 @@ start --task F002.T01 --repo app --kind test --title "只读检查 · Read-only 
 
 - `card`（别名 `intake`）只建 To do 卡并登记任务，卡体写入「原始需求 / 验收 / 仓库 / 范围 / 验收证据」5 节，`## Run` 留空；之后用同一 `--task/--repo/--title` `start` 即复用该卡，派工后 Run 追加进 `## Run`。直接 `start` 的卡由同一函数生成完整 6 节。
 bind --task F009.T01 --pane hc:t13d [--run-id R0024]   # 已运行的 chat 接管已建卡：只登记，不重发、不 board run
+start --dry-run --task F001.T01 --repo api --title "订单接口 · Order API" --brief "…" --scope server.py [--copy]   # 只读预览；card --dry-run 同理
 status [--task F001.T01 | --run R0001]
 sync --run R0001
 sync --run R0001 --reopen
@@ -104,6 +105,12 @@ cancel --run R0006 --reason "用户取消原因"
   1. `alma board show <boardId> --json` 列出全部卡，对照 `status` 的 `tasks`/`errors`（「未登记卡片」即候选）和卡 `cwd`/`chat.paneId`，挑出不属于本项目任务的卡（cwd 不在本项目仓或 `.worktrees` 下、标题不带本项目任务前缀）。
   2. 逐张 `alma board card <卡ID>` 核对后 `alma board rm <卡ID>`；已被 gather 发出填卡消息的 chat 不再追加消息，由其原会话自行忽略。
   3. 不要 `alma board delete`、不要动其他项目的看板、不要归档/关闭被 gather 打断的 chat；清理完再 `status` 确认 `errors` 无「未登记卡片」。
+
+### 派工前预览与 worktree 守卫
+
+- **先 dry-run 再 start**：`start --dry-run …`（参数与真实 start 完全一致）跑完全部只读前置后输出 dryRun 报告：将复用/新建的卡、预估 Run ID、工作树路径、分支、base/integrationBase、scope 命中的脏路径（含 ignored 与同仓其他树）、是否建议 `--copy`、`--copy` 将复制的路径+sha256、workspace 目标、gate/agent 与租约归属。它不写索引、不建树、不建卡、不取租约，普通终端也能用（与 `status` 一样豁免 `require_pmo`）；`card --dry-run` 同理预览将建卡标题、卡体前 5 节与同编号卡冲突。
+- **`git worktree add` 被 herdr 守卫拦截**（报错含 herdr/guard/protected/refus）时，PMO 报错会明确「这是 herdr 对 worktree 的守卫拦截，不是 git 错误」，Run 保留在 `stage=reserved`，不会重复建树。解除方法三选一：① 在 herdr 中为该 workspace 允许 worktree add，然后重试**同一条** start 命令续接；② 在允许的终端按报错给出的命令手工建好任务树，再重试同一 start（直接复用该树）；③ 已在该任务树上运行的 chat 用 `bind --task … --pane <pane> --worktree <树>` 登记接管。
+- 不要绕过守卫直接在根检出操作，也不要换目录/改路径重试；非守卫类 git 错误原样透传，按 git 错误处理。
 
 ## 验收证据契约
 
