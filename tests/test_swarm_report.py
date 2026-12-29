@@ -51,6 +51,72 @@ class SwarmReportTests(unittest.TestCase):
         self.runs.insert(0, dict(self.run, id="parent", team=dict(id=self.team_id)))
         self.run.update(reworkOf="parent", started="2026-01-01T00:03:00+00:00")
 
+    def rework_with_instruction(self):
+        self.rework()
+        self.run.update(id="R0009", members=["author", "protocol", "privacy"])
+        self.spaces[0]["chats"] = [
+            dict(pane_id=name, cwd=self.run["worktree"]) for name in self.run["members"]
+        ]
+        self.info["members"][1:] = [
+            dict(name=name, pane=name, state="waiting") for name in self.run["members"]
+        ]
+        for name in self.run["members"]:
+            self.responses["herdr/chat/turns?pane=" + name] = dict(session_id=name + "-session")
+        self.brief["to"] = self.run["members"]
+        instruction = dict(agent="coordinator", kind=None, seq=34, time=self.run["started"],
+                           to=self.run["members"], text="@author @protocol @privacy R0009 返工，沿用原团队。")
+        self.info["swarm"]["done"]["seq"] = 38
+        self.info["posts"] += [
+            instruction,
+            *(dict(self.worker, agent=name, seq=seq, time=self.run["started"])
+              for seq, name in enumerate(self.run["members"], 35)),
+            dict(self.settlement, seq=38, time=self.run["started"]),
+        ]
+        return instruction
+
+    def test_rework_accepts_named_instruction_without_new_brief(self):
+        self.rework_with_instruction()
+        report = self.report()
+        self.assertEqual(report["done"], 38)
+        self.assertEqual({name: member["seq"] for name, member in report["members"].items()},
+                         dict(author=35, protocol=36, privacy=37))
+
+    def test_rework_rejects_invalid_instructions(self):
+        instruction = self.rework_with_instruction()
+        for changes in (
+            dict(text="@author @protocol @privacy 返工"),
+            dict(text="@author @protocol @privacy R00090 返工"),
+            dict(text="@protocol @privacy R0009 返工"),
+            dict(text="@author-x @protocol @privacy R0009 返工"),
+            dict(text="@author @protocol @privacy R0009 进度同步"),
+            dict(text=None), dict(to=[]), dict(to=None), dict(to=["protocol", "privacy"]),
+            dict(to=["author", "protocol", "privacy", "outsider"]),
+            dict(time="2026-01-01T00:02:59Z"), dict(time="invalid"),
+            dict(agent="author"), dict(agent="outsider"), dict(seq=36), dict(seq=None),
+        ):
+            with self.subTest(changes=changes), mock.patch.dict(instruction, changes):
+                with self.assertRaisesRegex(ValueError, "缺有效成员回执 author"):
+                    self.report()
+        for field in ("time", "to", "seq"):
+            with self.subTest(missing=field), mock.patch.dict(instruction):
+                del instruction[field]
+                with self.assertRaisesRegex(ValueError, "缺有效成员回执 author"):
+                    self.report()
+
+    def test_rework_rejects_old_brief_without_new_instruction(self):
+        instruction = self.rework_with_instruction()
+        self.info["posts"].remove(instruction)
+        with self.assertRaisesRegex(ValueError, "缺有效成员回执 author"):
+            self.report()
+
+    def test_rework_rejects_settlement_before_member_receipt(self):
+        self.rework_with_instruction()
+        privacy, settlement = self.info["posts"][-2:]
+        privacy["seq"] = 39
+        self.info["posts"][-2:] = [settlement, privacy]
+        with self.assertRaisesRegex(ValueError, "缺有效成员回执 privacy"):
+            self.report()
+
     def test_rework_requires_new_round(self):
         self.rework()
         self.assertEqual(self.report(False)["done"], 7)
@@ -123,6 +189,12 @@ class SwarmReportTests(unittest.TestCase):
 
     def test_closing_rejects_plain_posts_instead_of_brief(self):
         del self.brief["kind"]
+        self.brief["text"] = "@worker @reviewer run 返工"
+        with self.assertRaisesRegex(ValueError, "缺有效成员回执 worker"):
+            self.report()
+
+    def test_closing_rejects_forged_formal_brief(self):
+        self.brief["agent"] = "worker"
         with self.assertRaisesRegex(ValueError, "缺有效成员回执 worker"):
             self.report()
 

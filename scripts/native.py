@@ -389,6 +389,18 @@ def local_squad(data, squad_id, members):
     return squad
 
 
+def swarm_rework_instruction(post, run, name):
+    recipients = post.get("to")
+    body = post.get("text")
+    return (bool(run.get("reworkOf")) and post.get("agent") == "coordinator"
+            and isinstance(recipients, list) and name in recipients
+            and all(recipient in run["members"] for recipient in recipients)
+            and isinstance(body, str) and "返工" in body
+            and re.search(rf"(?<![\w@])@{re.escape(name)}(?![\w-])", body) is not None
+            and re.search(rf"\b{re.escape(run['id'])}\b", body) is not None
+            and type(post.get("seq")) is int)
+
+
 def swarm_report(data, run, team_id, spaces, closing):
     require(re.fullmatch(r"sw_[a-zA-Z0-9]+", team_id or ""), "请用 --team 绑定实际 Swarm ID")
     info = get("herdr/swarm?id=" + team_id)
@@ -431,7 +443,9 @@ def swarm_report(data, run, team_id, spaces, closing):
         identity = get("herdr/chat/turns?pane=" + urllib.parse.quote(pane, safe=":"))
         if closing:
             briefs = [post["seq"] for post in info["posts"]
-                      if post.get("kind") == "brief" and name in post["to"] and current(post)]
+                      if post.get("agent") == "coordinator" and current(post)
+                      and ((post.get("kind") == "brief" and name in (post.get("to") or []))
+                           or swarm_rework_instruction(post, run, name))]
             require(identity.get("session_id") and member["state"] in ("waiting", "done", "idle", "stopped")
                     and last.get("kind") == "done" and current(last) and "coordinator" in last.get("to", []) and briefs
                     and max(briefs) < last["seq"] < report["done"] and "[done]" in last["text"]
