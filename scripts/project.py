@@ -66,6 +66,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
+import codex_trust
 import native
 from native import alma, command, current_time, get, git, matching_workspace, require, unique
 
@@ -440,6 +441,16 @@ def record_run(data, run):
     return body
 
 
+def ensure_codex_trust(target, repo, root, agent, context):
+    """启动 Codex 前的固定前置：在真实 CODEX_HOME 按规范化 cwd 去重登记 projects 信任。
+    只对主仓已 trusted 的受管 worktree 生效；其他情况跳过（不自动授予未知目录），
+    显式非 trusted 条目保留并报错停止。非 Codex agent 直接跳过。"""
+    try:
+        return codex_trust.ensure_trust(target, repo=repo, project_root=root, agent=agent)
+    except ValueError as error:
+        raise ValueError(context + "：Codex 目录信任前置失败（" + str(error) + "）") from None
+
+
 def prepare_workspace(root, data, key, agent, dry=False):
     """定位/创建 Herdr Workspace，返回 workspace_id。dry=True 只读：不 alma herdr new、不写索引，不在线时返回 None。"""
     repo = repo_path(root, data, key)
@@ -449,6 +460,7 @@ def prepare_workspace(root, data, key, agent, dry=False):
         return workspace["workspace_id"] if workspace else None
     if not workspace:
         require(not record["workspaceId"], "原 Herdr Workspace 不在线，请先检查")
+        ensure_codex_trust(repo, repo, root, agent, "创建 Herdr Workspace")
         alma("herdr", "new", "--new-workspace", "--cwd", str(repo), "--title",
              data["name"] + " · " + key, "--agent", agent)
         workspace = matching_workspace(repo)
@@ -1128,6 +1140,10 @@ def launch(root, data, run):
                  "--body", body, "--agent", run["agent"])
         card = checked_card(data, run)
         require(card["column"] in ("todo", "review"), "主卡不允许派工")
+        if not run.get("paneId"):
+            # 新会话启动点：正式 Run / 可控 Swarm 的成员都在该 worktree 的 cwd 启动 Codex，
+            # 启动前先完成受管 worktree 的目录信任前置，失败则停在未派工状态可重试同一 start。
+            ensure_codex_trust(tree, run["repo"], root, run["agent"], "派工启动 " + run["id"])
         run.update(state="starting", stage="dispatching", historyCursor=len(card.get("history", [])))
         save(root, data)
         if run.get("paneId"):
