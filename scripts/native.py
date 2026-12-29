@@ -389,20 +389,35 @@ def local_squad(data, squad_id, members):
     return squad
 
 
-def swarm_report(run, team_id, spaces, closing):
+def swarm_report(data, run, team_id, spaces, closing):
     require(re.fullmatch(r"sw_[a-zA-Z0-9]+", team_id or ""), "请用 --team 绑定实际 Swarm ID")
     info = get("herdr/swarm?id=" + team_id)
     swarm = info["swarm"]
     members = {item["name"]: item for item in info["members"]}
     require(swarm["id"] == team_id and swarm["workspaceId"] == run["workspaceId"] and
             members["coordinator"]["pane"] == run["paneId"], "Swarm 协调者或 Workspace 不匹配")
-    require(datetime.datetime.fromisoformat(swarm["createdAt"].replace("Z", "+00:00")) >=
-            datetime.datetime.fromisoformat(run["started"]), "不能复用旧 Swarm")
+    started = datetime.datetime.fromisoformat(run["started"].replace("Z", "+00:00"))
+    earliest = started
+    if run.get("reworkOf"):
+        earliest = min(datetime.datetime.fromisoformat(item["started"].replace("Z", "+00:00"))
+                       for item in data["runs"] if item["task"] == run["task"])
+    require(datetime.datetime.fromisoformat(swarm["createdAt"].replace("Z", "+00:00")) >= earliest,
+            "不能复用旧 Swarm")
+
+    def current(post):
+        timestamp = post.get("time")
+        if not isinstance(timestamp, str):
+            return False
+        try:
+            return datetime.datetime.fromisoformat(timestamp.replace("Z", "+00:00")) >= started
+        except (TypeError, ValueError):
+            return False
+
     report = dict(id=team_id, members={}, done=(swarm.get("done") or {}).get("seq"))
     if closing:
         require(report["done"] and set(members) == {"coordinator", *run["members"]}, "Swarm 成员不齐或未结算")
         require(any(post["agent"] == "coordinator" and post.get("kind") == "done" and
-                    post["seq"] == report["done"] for post in info["posts"]), "缺少协调者结算")
+                    post["seq"] == report["done"] and current(post) for post in info["posts"]), "缺少协调者结算")
     for name, member in members.items():
         if name == "coordinator":
             continue
@@ -412,12 +427,13 @@ def swarm_report(run, team_id, spaces, closing):
         require(located and located[0]["workspace_id"] == run["workspaceId"] and
                 Path(located[1]["cwd"]).resolve() == Path(run["worktree"]), "成员超出授权工作树或已离线 " + name)
         posts = [post for post in info["posts"] if post["agent"] == name]
-        briefs = [post["seq"] for post in info["posts"] if post.get("kind") == "brief" and name in post["to"]]
         last = posts[-1] if posts else {}
         identity = get("herdr/chat/turns?pane=" + urllib.parse.quote(pane, safe=":"))
         if closing:
+            briefs = [post["seq"] for post in info["posts"]
+                      if post.get("kind") == "brief" and name in post["to"] and current(post)]
             require(identity.get("session_id") and member["state"] in ("waiting", "done", "idle", "stopped")
-                    and last.get("kind") == "done" and "coordinator" in last.get("to", []) and briefs
+                    and last.get("kind") == "done" and current(last) and "coordinator" in last.get("to", []) and briefs
                     and max(briefs) < last["seq"] < report["done"] and "[done]" in last["text"]
                     and not re.search(r"\bFAIL(?:ED)?\b|未通过|不通过", last["text"], re.I), "缺有效成员回执 " + name)
         report["members"][name] = dict(pane=pane, session=identity.get("session_id"), seq=last.get("seq"))
@@ -466,8 +482,8 @@ def team_report(data, run, team_id, spaces, closing=False):
     if run["executor"] == "direct":
         require(not team_id, "普通执行不能绑定团队")
         return None
-    require(team_id and not any(item.get("team", {}).get("id") == team_id and item["id"] != run["id"]
+    require(team_id and not any(item.get("team", {}).get("id") == team_id and item["task"] != run["task"]
                                 for item in data["runs"]), "必须绑定本轮唯一的 Swarm 或 Operation")
     if run["executor"] == "swarm":
-        return swarm_report(run, team_id, spaces, closing)
+        return swarm_report(data, run, team_id, spaces, closing)
     return legion_report(data, run, team_id, spaces, closing)

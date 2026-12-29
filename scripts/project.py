@@ -805,7 +805,10 @@ def worker_message(data, run):
     if run.get("copiedPaths"):
         role += " 注意：" + COPIED_NOTE + " 路径: " + ", ".join(item["path"] for item in run["copiedPaths"]["paths"]) + "。"
     team = ""
-    if run["executor"] == "swarm":
+    if run["executor"] == "swarm" and run.get("reworkOf"):
+        team = ("你是本次返工的 Swarm 协调者：继续使用原 Swarm（" + (run.get("team", {}).get("id") or "ID 见 PMO 指令") + "），不要新建 Swarm、不要更换成员；"
+                "用 alma swarm 点名原成员按退回项修正，收齐各自 @coordinator [done] 后结算，回报同一 Swarm ID。")
+    elif run["executor"] == "swarm":
         team = ("你是本次 Swarm 唯一协调者，先读原生 swarm 技能，用 alma swarm 在本树创建这些成员："
                 + ",".join(run["members"]) + "。仅首名成员可按本任务的写入许可写入，其余只读。"
                 "必须收齐各自 @coordinator [done] 回执并结算；不得提前归档。回报真实 Swarm ID。")
@@ -820,7 +823,8 @@ def worker_message(data, run):
                     " | result=PASS或FAIL | method=实际工具或命令 | target=http://127.0.0.1:<显式端口>/<路径> | "
                     "checks=实际步骤与结果 | errors=0或具体错误")
     intake = (data["tasks"].get(run["task"]) or {}).get("intake") or {}
-    card = card_body(run["task"], run["title"], intake.get("brief") or run["brief"],
+    brief = run["brief"] if run.get("reworkOf") or run.get("previous") else intake.get("brief") or run["brief"]
+    card = card_body(run["task"], run["title"], brief,
                      intake.get("accept") or extract_acceptance(run["brief"]), run["repo"], run["scope"], run["gate"],
                      [run_line(run)])
     return "\n".join(filter(None, ["硬边界（优先于本卡任务说明）：" + boundary, role, card, team,
@@ -879,7 +883,7 @@ def reserve(root, data, args, info):
         require(not parent.get("reviewOf"), "请使用实现或测试 Run ID")
         require(not getattr(args, "copy", False), "--copy 仅首次派工可用，continue/rework/review 不接受")
         child = unique([item for item in data["runs"] if item.get("previous") == args.run
-                        and item["action"] == args.action and item["state"] != "cancelled"], args.run)
+                        and item["action"] == args.action and item["state"] not in CLOSED], args.run)
         if child:
             require(child["brief"] == args.brief and child["agent"] == (args.agent or parent["agent"]),
                     "同轮请求内容冲突")
@@ -892,7 +896,9 @@ def reserve(root, data, args, info):
         schedule, executor, squad, members = "single", "direct", None, []
         scope = parent["scope"] if kind != "review" else []
         gate = parent["gate"]
-        if kind != "review" and parent["executor"] != "direct":
+        if args.action == "rework" and parent["executor"] == "swarm":
+            schedule, executor, squad, members = "single", parent["executor"], parent.get("squad"), list(parent["members"])
+        elif kind != "review" and parent["executor"] != "direct":
             raise ValueError("团队任务请先由原团队完成；禁止自动转为直接派工")
     else:
         key, name = valid_key(args.repo), valid_key(args.task)
@@ -977,8 +983,9 @@ def reserve(root, data, args, info):
             prior_card = checked_card(data, parent)
             live, session = observe_run(parent, prior_card, native.workspaces())
             reuse = (live in ("idle", "sleeping", "done") and not parent.get("boundBy") and parent["agent"] == agent and
-                     parent["executor"] == "direct" and parent["state"] not in CLOSED and
+                     parent["executor"] in ("direct", "swarm") and parent["state"] not in CLOSED and
                      session.get("agentSessionId") and session["agentSessionId"] == parent["session"]["agentSessionId"])
+            require(executor != "swarm" or reuse, "Swarm 返工必须复用原协调者会话")
             require(reuse or live in STOPPED or parent["state"] in CLOSED, "原执行状态不明，禁止重派")
             if not reuse:
                 require(live in ("archived", "shell_only", "missing") and prior_card["column"] == "review",
@@ -1040,6 +1047,8 @@ def reserve(root, data, args, info):
                 run.update(paneId=parent["paneId"], session=parent["session"].copy())
             if args.action == "rework":
                 run["reworkOf"] = parent["id"]
+                if executor == "swarm" and parent.get("team"):
+                    run["team"] = dict(parent["team"])
             else:
                 run["replacesRunId"] = parent["id"]
             if parent["state"] not in CLOSED:

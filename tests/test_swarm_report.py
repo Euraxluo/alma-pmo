@@ -12,7 +12,7 @@ class SwarmReportTests(unittest.TestCase):
     def setUp(self):
         worktree = str(Path(__file__).resolve().parents[1])
         self.team_id = "sw_fixture"
-        self.run = dict(id="run", executor="swarm", workspaceId="ws", paneId="lead",
+        self.run = dict(id="run", task="task", executor="swarm", workspaceId="ws", paneId="lead",
                         started="2026-01-01T00:00:00+00:00", members=["worker", "reviewer"],
                         worktree=worktree)
         self.spaces = [dict(workspace_id="ws", chats=[
@@ -32,6 +32,9 @@ class SwarmReportTests(unittest.TestCase):
                    dict(agent="coordinator", seq=4, to=["worker", "reviewer"], text="普通帖"),
                    self.worker, self.reviewer, self.settlement],
         )
+        for post in self.info["posts"]:
+            post["time"] = "2026-01-01T00:02:00Z"
+        self.runs = [self.run]
         self.responses = {
             "herdr/swarm?id=" + self.team_id: self.info,
             "herdr/chat/turns?pane=worker": dict(session_id="worker-session"),
@@ -42,7 +45,55 @@ class SwarmReportTests(unittest.TestCase):
         self.addCleanup(getter.stop)
 
     def report(self, closing=True):
-        return native.team_report(dict(runs=[self.run]), self.run, self.team_id, self.spaces, closing=closing)
+        return native.team_report(dict(runs=self.runs), self.run, self.team_id, self.spaces, closing=closing)
+
+    def rework(self):
+        self.runs.insert(0, dict(self.run, id="parent", team=dict(id=self.team_id)))
+        self.run.update(reworkOf="parent", started="2026-01-01T00:03:00+00:00")
+
+    def test_rework_requires_new_round(self):
+        self.rework()
+        self.assertEqual(self.report(False)["done"], 7)
+        with self.assertRaisesRegex(ValueError, "缺少协调者结算"):
+            self.report()
+        self.info["swarm"]["done"]["seq"] = 11
+        settlement = dict(self.settlement, seq=11, time=self.run["started"])
+        self.info["posts"].append(settlement)
+        with self.assertRaisesRegex(ValueError, "缺有效成员回执"):
+            self.report()
+        self.info["posts"][-1:] = [
+            dict(self.brief, seq=8, time=self.run["started"]),
+            dict(self.worker, seq=9, time=self.run["started"]),
+            dict(self.reviewer, seq=10, time=self.run["started"]), settlement]
+        self.assertEqual(self.report()["done"], 11)
+
+    def test_required_posts_need_valid_current_time(self):
+        for post in (self.brief, self.worker, self.reviewer, self.settlement):
+            for stamp in (None, "invalid", "2025-12-31T23:59:59Z"):
+                with self.subTest(seq=post["seq"], stamp=stamp), mock.patch.dict(post):
+                    if stamp is None:
+                        del post["time"]
+                    else:
+                        post["time"] = stamp
+                    with self.assertRaisesRegex(ValueError, "缺少协调者结算|缺有效成员回执"):
+                        self.report()
+
+    def test_cross_task_reuse_rejected(self):
+        self.rework()
+        self.runs[0]["task"] = "other"
+        with self.assertRaisesRegex(ValueError, "必须绑定本轮唯一"):
+            self.report(False)
+
+    def test_creation_cutoff(self):
+        self.rework()
+        self.info["swarm"]["createdAt"] = "2025-12-31T23:59:59Z"
+        with self.assertRaisesRegex(ValueError, "不能复用旧 Swarm"):
+            self.report(False)
+        self.info["swarm"]["createdAt"] = self.runs[0]["started"]
+        self.report(False)
+        del self.run["reworkOf"]
+        with self.assertRaisesRegex(ValueError, "不能复用旧 Swarm"):
+            self.report(False)
 
     def test_sync_accepts_plain_posts(self):
         report = self.report(closing=False)
