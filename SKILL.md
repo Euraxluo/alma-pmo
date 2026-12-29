@@ -132,6 +132,7 @@ EVIDENCE: gate=browser | result=PASS | method=alma browser | target=http://127.0
 
 ## 恢复、团队与边界
 
+- **委派 done 不等于项目交付**：@alma 的 dispatch 结束或预算结束导致 `personalRun status != running` 时，`require_pmo()` 拒绝 @pmo 写命令是正确保护，不代表交付完成；续做需 @alma 重新委派或由用户 @pmo 私聊 DM。项目交付状态以 `status`/`recover` 的 Run、独立评审 PASS 回执与集成头为准（Run finish + 独立评审 PASS + 集成到集成分支），不得因委派 done 放宽写入门禁。
 - 执行后分段等，先 `status`，再按 Run `sync`。`status`/`recover` 输出 `resumeCommand`（`alma://thread/<控制线程ID>`）与 `controlThread`；用户追问「继续 X 项目」时 @alma 按 [`references/alma-routing.md`](references/alma-routing.md) 路由回原控制线程（`alma thread notify`），不新开 PMO 会话。Doing 长时间无进展、卡停但 Agent 未完、身份不一致时先查原 Pane，不能因 idle 就完成。发生中断只重试完全相同管理命令；出现待确认的外部操作先查原卡，不另派。仅原会话已停且缺回执可 `sync --run ID --remind` 补证一次；卡被提前移到 Done 或 Doing 停滞时，核实原会话回执后 `sync --run ID --reopen` 只恢复 Review，不算通过。普通追问不另建 Run。
 - 评审失败先 reject 评审 Run，再 rework 原实现 Run，保留原 SHA，禁止用新业务编号躲避。连续三次失败先阻塞，分析新策略再 rework 加 `--resolution`。评审成功先 finish 评审，再以固定 SHA 按授权快进登记的集成分支。外部仓 `rebase --run` 重锚后候选 SHA 已变，旧回执作废，必须重新 `review`。`finish --integrate` 前会再查一次 scope∩dirty（含 ignored 与同仓其他树），根检出命中则拒绝且 pending 自动撤回，可直接重试。无回执、证据不合规、未验收、失败、被替代、取消、部分仓通过都不等于功能交付。取消先处理关联评审；`cancelPending` 不是已取消，先核实实际停止再重试 cancel；保留未提交变更和树。
 - 归档回读不等于恢复成功。live、已归档、仅 shell、离线、丢失与冲突分开。只剩缓存不能冒充原会话，不能强制改 Session 标识或使用他人的 Pane。

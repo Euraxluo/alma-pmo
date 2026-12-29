@@ -56,6 +56,95 @@ def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+_PMO_ACTIVE_TOOL_STATES = frozenset(("input-streaming", "input-available", "executing", "running"))
+_PMO_MESSAGE_LIMIT = 8
+_PMO_CALL_ERROR = "无法核实 PMO 当前工具调用，不执行写入"
+
+
+def pmo_page_integer(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def pmo_top_level(item, message=None, part=None):
+    for value in (item, message, part):
+        if value is None:
+            continue
+        if value.get("parentToolCallId") not in (None, ""):
+            return False
+        depth = value.get("depth")
+        if depth is not None and (isinstance(depth, bool) or depth != 0):
+            return False
+    return True
+
+
+def pmo_message_page(page, thread_id, requested_offset):
+    fields = ("messages", "total", "offset", "limit", "hasMore", "nextOffset", "missingMessageIds")
+    require(isinstance(page, dict) and all(field in page for field in fields), _PMO_CALL_ERROR)
+    messages = page["messages"]
+    total = page["total"]
+    offset = page["offset"]
+    limit = page["limit"]
+    has_more = page["hasMore"]
+    next_offset = page["nextOffset"]
+    missing = page["missingMessageIds"]
+    require(isinstance(messages, list) and isinstance(missing, list) and not missing, _PMO_CALL_ERROR)
+    require(pmo_page_integer(total) and total > 0, _PMO_CALL_ERROR)
+    require(pmo_page_integer(offset) and offset == requested_offset and offset < total, _PMO_CALL_ERROR)
+    require(pmo_page_integer(limit) and limit == _PMO_MESSAGE_LIMIT, _PMO_CALL_ERROR)
+    require(isinstance(has_more, bool), _PMO_CALL_ERROR)
+    expected_more = offset + limit < total
+    require(has_more == expected_more, _PMO_CALL_ERROR)
+    if expected_more:
+        require(pmo_page_integer(next_offset) and next_offset == offset + limit, _PMO_CALL_ERROR)
+    else:
+        require(next_offset is None, _PMO_CALL_ERROR)
+    require(len(messages) == min(limit, total - offset), _PMO_CALL_ERROR)
+    seen_ids = set()
+    for item in messages:
+        require(isinstance(item, dict), _PMO_CALL_ERROR)
+        message_id = item.get("id")
+        require(isinstance(message_id, str) and message_id and message_id not in seen_ids, _PMO_CALL_ERROR)
+        seen_ids.add(message_id)
+        require(item.get("threadId") == thread_id, _PMO_CALL_ERROR)
+        message = item.get("message")
+        require(isinstance(message, dict), _PMO_CALL_ERROR)
+        require(message.get("threadId") in (None, thread_id), _PMO_CALL_ERROR)
+    return page
+
+
+def pmo_message_history(thread_id):
+    def fetch(offset):
+        args = ["thread", "messages", thread_id, str(_PMO_MESSAGE_LIMIT)]
+        if offset:
+            args.extend(["--offset", str(offset)])
+        args.append("--json")
+        return pmo_message_page(json.loads(alma(*args)), thread_id, offset)
+
+    first = fetch(0)
+    latest_offset = max(0, first["total"] - first["limit"])
+    if latest_offset == 0:
+        return first["messages"]
+    latest = fetch(latest_offset)
+    require(latest["total"] == first["total"], _PMO_CALL_ERROR)
+    return latest["messages"]
+
+
+def pmo_active_tool_call(messages, tool_id):
+    assistant = [item for item in messages
+                 if pmo_top_level(item, item.get("message"))
+                 and item["message"].get("role") == "assistant"]
+    require(assistant, _PMO_CALL_ERROR)
+    latest = assistant[-1]
+    parts = latest["message"].get("parts")
+    require(isinstance(parts, list), _PMO_CALL_ERROR)
+    matching = [part for part in parts if isinstance(part, dict) and part.get("toolCallId") == tool_id]
+    require(matching, _PMO_CALL_ERROR)
+    for part in matching:
+        require(part.get("type") == "tool-Bash"
+                and part.get("state") in _PMO_ACTIVE_TOOL_STATES
+                and pmo_top_level(latest, latest["message"], part), _PMO_CALL_ERROR)
+
+
 def require_pmo():
     thread_id = os.getenv("ALMA_THREAD_ID")
     tool_id = os.getenv("ALMA_TOOL_CALL_ID")
@@ -85,11 +174,7 @@ def require_pmo():
                 and job["kind"] == "dispatch" and job["status"] == "running", "PMO 委派已结束或身份不符")
     else:
         require(thread_id == bot.get("dmThreadId"), "不是 PMO 私聊或委派线程")
-    history = json.loads(alma("thread", "messages", thread_id, "8", "--json"))
-    require(any(part.get("toolCallId") == tool_id and part.get("type") == "tool-Bash"
-                and part.get("state") in ("input-streaming", "input-available", "executing", "running")
-                for item in history["messages"] if item["message"].get("role") == "assistant"
-                for part in item["message"].get("parts", [])), "无法核实 PMO 当前工具调用，不执行写入")
+    pmo_active_tool_call(pmo_message_history(thread_id), tool_id)
 
 
 def thread_info(thread_id):

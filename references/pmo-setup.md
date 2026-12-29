@@ -137,6 +137,7 @@ python3 -B "$HOME/.config/alma/skills/alma-pmo/scripts/project.py" --help
 | `未找到 @pmo Bot` | 运行 `sync_pmo_setup.py --apply`，或按第 4 节手动创建 `slug=pmo` 的 Bot。 |
 | `不是活动的 @pmo 顶层线程` | 确认 `enabled=true`；确认是从 @pmo 的 DM 或真实 `alma bot ask pmo` 委派线程调用，而不是普通终端/Worker。 |
 | `仅允许 @pmo 在当前 Alma 工具调用内写入` | 不要在普通 shell 直接运行写命令；由 @pmo 在顶层 Alma 工具调用中执行，状态查询用 `status`。 |
+| `PMO 委派已结束或身份不符` / `无法核实 PMO 当前工具调用` | 先核对 `thread info` 的 `personalRun` 与 `personal run` 是否仍为 `running`。@alma dispatch 结束或预算结束即委派 done（`personalRun status != running`），此时 @pmo 写命令被拒是正确保护，不代表项目交付；续做需 @alma 重新委派或 @pmo 私聊 DM。项目交付状态以 `status`/`recover` 的 Run、独立评审 PASS 回执和集成头为准（Run finish + 独立评审 PASS + 集成到集成分支）。若委派仍在运行，再核对最新页当前顶层 assistant 消息中是否有匹配的活跃 `tool-Bash`；不要放宽门禁。 |
 | 只有 `SKILL.md`，脚本报错找不到 | 重新复制完整 `alma-pmo/` 目录，保留 `manifest.json`、`scripts/` 与 `references/`。 |
 | @alma 不知道要调用 @pmo | 运行 `sync_pmo_setup.py --check`；检查 `~/.config/alma/SOUL.md` 是否有带标记的 `alma bot ask pmo` 路由块。 |
 | 升级后 Bot 行为仍是旧提示词 | 执行 `sync_pmo_setup.py --apply`；Bot SOUL 是快照，不会随 Skill 文件自动改写。 |
