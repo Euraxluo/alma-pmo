@@ -67,12 +67,7 @@ def pmo_page_integer(value):
 
 def pmo_top_level(item, message=None, part=None):
     for value in (item, message, part):
-        if value is None:
-            continue
-        if value.get("parentToolCallId") not in (None, ""):
-            return False
-        depth = value.get("depth")
-        if depth is not None and (isinstance(depth, bool) or depth != 0):
+        if value is not None and value.get("parentToolCallId") not in (None, ""):
             return False
     return True
 

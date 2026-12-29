@@ -34,11 +34,17 @@ def thread_messages(count, last_role="assistant", last_part=None):
     messages = []
     for index in range(count - 1):
         role = "user" if index % 2 == 0 else "assistant"
-        messages.append(message_row("m%d" % index, role, [{"type": "text", "text": "m%d" % index}]))
+        messages.append(message_row(
+            "m%d" % index,
+            role,
+            [{"type": "text", "text": "m%d" % index}],
+            depth=index,
+        ))
     messages.append(message_row(
         "m%d" % (count - 1),
         last_role,
         [bash_part() if last_part is None else last_part],
+        depth=count - 1,
     ))
     return messages
 
@@ -118,6 +124,12 @@ class RequirePmoCase(unittest.TestCase):
             "limit": limit,
             "hasMore": next_cursor < total,
             "nextOffset": next_cursor if next_cursor < total else None,
+            "contentMode": "original",
+            "sourceTextTruncated": False,
+            "coverageNote": (
+                "Source pagination only; outer tool compaction may omit content. "
+                "Inspect compaction markers before claiming full model-visible coverage."
+            ),
         }
 
     def fake_alma(self, *args):
@@ -154,8 +166,25 @@ class RequirePmoCase(unittest.TestCase):
         for count, offsets in expected.items():
             with self.subTest(count=count):
                 self.reset_thread(count)
+                self.assertEqual([item["depth"] for item in self.messages], list(range(count)))
+                self.assertEqual(self.messages[-1]["depth"], count - 1)
+                self.assertEqual(self.messages[-1]["message"]["role"], "assistant")
                 native.require_pmo()
                 self.assertEqual(self.message_offsets(), offsets)
+
+    def test_real_page_shape_for_100_messages_latest_page(self):
+        self.reset_thread(100)
+        page = self.default_page(92)
+        self.assertEqual(page["total"], 100)
+        self.assertEqual(page["offset"], 92)
+        self.assertEqual(page["limit"], 8)
+        self.assertEqual(len(page["messages"]), 8)
+        self.assertFalse(page["hasMore"])
+        self.assertIsNone(page["nextOffset"])
+        self.assertEqual(page["messages"][-1]["depth"], 99)
+        self.assertEqual(page["messages"][-1]["message"]["role"], "assistant")
+        native.require_pmo()
+        self.assertEqual(self.message_offsets(), [0, 92])
 
     def test_accepts_all_active_states_and_running_delegation(self):
         for state in ("input-streaming", "input-available", "executing", "running"):
@@ -303,15 +332,15 @@ class RequirePmoCase(unittest.TestCase):
 
     def test_rejects_call_superseded_by_later_assistant_message(self):
         self.reset_thread(9)
-        self.messages[5] = message_row("m5", "assistant", [bash_part()])
-        self.messages[7] = message_row("m7", "assistant", [{"type": "text", "text": "later"}])
-        self.messages[8] = message_row("m8", "assistant", [{"type": "text", "text": "latest"}])
+        self.messages[5] = message_row("m5", "assistant", [bash_part()], depth=5)
+        self.messages[7] = message_row("m7", "assistant", [{"type": "text", "text": "later"}], depth=7)
+        self.messages[8] = message_row("m8", "assistant", [{"type": "text", "text": "latest"}], depth=8)
         self.assert_call_rejected()
 
     def test_rejects_call_only_on_earlier_page(self):
         self.reset_thread(16)
-        self.messages[0] = message_row("m0", "assistant", [bash_part()])
-        self.messages[-1] = message_row("m15", "assistant", [{"type": "text", "text": "latest"}])
+        self.messages[0] = message_row("m0", "assistant", [bash_part()], depth=0)
+        self.messages[-1] = message_row("m15", "assistant", [{"type": "text", "text": "latest"}], depth=15)
         self.assert_call_rejected()
 
     def test_rejects_non_generating_thread(self):
@@ -339,7 +368,6 @@ class RequirePmoCase(unittest.TestCase):
 
         def child_row(self):
             self.messages[-1]["parentToolCallId"] = "call_parent"
-            self.messages[-1]["depth"] = 1
 
         def child_part(self):
             self.messages[-1]["message"]["parts"][0]["parentToolCallId"] = "call_parent"
