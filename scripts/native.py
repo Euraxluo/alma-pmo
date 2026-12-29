@@ -401,7 +401,7 @@ def swarm_report(run, team_id, spaces, closing):
     report = dict(id=team_id, members={}, done=(swarm.get("done") or {}).get("seq"))
     if closing:
         require(report["done"] and set(members) == {"coordinator", *run["members"]}, "Swarm 成员不齐或未结算")
-        require(any(post["agent"] == "coordinator" and post["kind"] == "done" and
+        require(any(post["agent"] == "coordinator" and post.get("kind") == "done" and
                     post["seq"] == report["done"] for post in info["posts"]), "缺少协调者结算")
     for name, member in members.items():
         if name == "coordinator":
@@ -412,7 +412,7 @@ def swarm_report(run, team_id, spaces, closing):
         require(located and located[0]["workspace_id"] == run["workspaceId"] and
                 Path(located[1]["cwd"]).resolve() == Path(run["worktree"]), "成员超出授权工作树或已离线 " + name)
         posts = [post for post in info["posts"] if post["agent"] == name]
-        briefs = [post["seq"] for post in info["posts"] if post["kind"] == "brief" and name in post["to"]]
+        briefs = [post["seq"] for post in info["posts"] if post.get("kind") == "brief" and name in post["to"]]
         last = posts[-1] if posts else {}
         identity = get("herdr/chat/turns?pane=" + urllib.parse.quote(pane, safe=":"))
         if closing:

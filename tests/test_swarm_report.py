@@ -1,0 +1,116 @@
+"""Swarm 同步与收尾门禁测试，不调用真实 Alma。"""
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import native
+
+
+class SwarmReportTests(unittest.TestCase):
+    def setUp(self):
+        worktree = str(Path(__file__).resolve().parents[1])
+        self.team_id = "sw_fixture"
+        self.run = dict(id="run", executor="swarm", workspaceId="ws", paneId="lead",
+                        started="2026-01-01T00:00:00+00:00", members=["worker", "reviewer"],
+                        worktree=worktree)
+        self.spaces = [dict(workspace_id="ws", chats=[
+            dict(pane_id=name, cwd=worktree) for name in self.run["members"]
+        ])]
+        self.brief = dict(agent="coordinator", kind="brief", seq=3, to=["worker", "reviewer"])
+        self.worker = dict(agent="worker", kind="done", seq=5, to=["coordinator"],
+                           text="@coordinator [done]")
+        self.reviewer = dict(self.worker, agent="reviewer", seq=6)
+        self.settlement = dict(agent="coordinator", kind="done", seq=7, text="[done]")
+        self.info = dict(
+            swarm=dict(id=self.team_id, workspaceId="ws", createdAt="2026-01-01T00:01:00Z",
+                       done=dict(seq=7)),
+            members=[dict(name="coordinator", pane="lead"), dict(name="worker", pane="worker", state="waiting"),
+                     dict(name="reviewer", pane="reviewer", state="idle")],
+            posts=[dict(agent="worker", seq=1), dict(agent="reviewer", seq=2), self.brief,
+                   dict(agent="coordinator", seq=4, to=["worker", "reviewer"], text="普通帖"),
+                   self.worker, self.reviewer, self.settlement],
+        )
+        self.responses = {
+            "herdr/swarm?id=" + self.team_id: self.info,
+            "herdr/chat/turns?pane=worker": dict(session_id="worker-session"),
+            "herdr/chat/turns?pane=reviewer": dict(session_id="reviewer-session"),
+        }
+        getter = mock.patch.object(native, "get", side_effect=self.responses.__getitem__)
+        getter.start()
+        self.addCleanup(getter.stop)
+
+    def report(self, closing=True):
+        return native.team_report(dict(runs=[self.run]), self.run, self.team_id, self.spaces, closing=closing)
+
+    def test_sync_accepts_plain_posts(self):
+        report = self.report(closing=False)
+        self.assertEqual({name: member["seq"] for name, member in report["members"].items()},
+                         dict(worker=5, reviewer=6))
+
+    def test_closing_accepts_plain_posts_with_valid_receipts(self):
+        self.assertEqual(self.report(), dict(id=self.team_id, done=7, members=dict(
+            worker=dict(pane="worker", session="worker-session", seq=5),
+            reviewer=dict(pane="reviewer", session="reviewer-session", seq=6),
+        )))
+
+    def test_closing_rejects_member_text_without_done_kind(self):
+        del self.worker["kind"]
+        with self.assertRaisesRegex(ValueError, "缺有效成员回执 worker"):
+            self.report()
+
+    def test_closing_rejects_settlement_text_without_done_kind(self):
+        del self.settlement["kind"]
+        with self.assertRaisesRegex(ValueError, "缺少协调者结算"):
+            self.report()
+
+    def test_closing_rejects_settlement_at_wrong_sequence(self):
+        self.settlement["seq"] = 8
+        with self.assertRaisesRegex(ValueError, "缺少协调者结算"):
+            self.report()
+
+    def test_closing_rejects_plain_posts_instead_of_brief(self):
+        del self.brief["kind"]
+        with self.assertRaisesRegex(ValueError, "缺有效成员回执 worker"):
+            self.report()
+
+    def test_closing_rejects_invalid_member_receipts(self):
+        for changes in (dict(to=["reviewer"]), dict(text="@coordinator 完成"),
+                        *(dict(text="@coordinator [done] " + marker)
+                          for marker in ("FAIL", "failed", "未通过", "不通过")),
+                        dict(seq=3), dict(seq=7)):
+            with self.subTest(changes=changes), mock.patch.dict(self.worker, changes):
+                with self.assertRaisesRegex(ValueError, "缺有效成员回执 worker"):
+                    self.report()
+
+    def test_closing_rejects_active_member(self):
+        self.info["members"][1]["state"] = "running"
+        with self.assertRaisesRegex(ValueError, "缺有效成员回执 worker"):
+            self.report()
+
+    def test_closing_rejects_missing_session(self):
+        del self.responses["herdr/chat/turns?pane=worker"]["session_id"]
+        with self.assertRaisesRegex(ValueError, "缺有效成员回执 worker"):
+            self.report()
+
+    def test_closing_rejects_duplicate_sessions(self):
+        self.responses["herdr/chat/turns?pane=reviewer"]["session_id"] = "worker-session"
+        with self.assertRaisesRegex(ValueError, "Swarm 成员会话重复"):
+            self.report()
+
+    def test_closing_rejects_member_set_mismatch(self):
+        self.info["members"].pop()
+        with self.assertRaisesRegex(ValueError, "Swarm 成员不齐或未结算"):
+            self.report()
+
+    def test_closing_rejects_unsettled_swarm(self):
+        self.info["swarm"]["done"] = {}
+        self.info["posts"].remove(self.settlement)
+        with self.assertRaisesRegex(ValueError, "Swarm 成员不齐或未结算"):
+            self.report()
+
+    def test_sync_does_not_require_settlement(self):
+        self.info["swarm"]["done"] = {}
+        self.info["posts"].remove(self.settlement)
+        self.assertIsNone(self.report(closing=False)["done"])
