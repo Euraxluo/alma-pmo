@@ -172,6 +172,60 @@ class SwarmReportTests(unittest.TestCase):
             reviewer=dict(pane="reviewer", session="reviewer-session", seq=6),
         )))
 
+    def split_briefs(self):
+        self.brief.update(to=[], text="@worker 实现修复")
+        self.info["posts"][3] = dict(self.brief, seq=4, to=["reviewer"], text="@reviewer 检查修复")
+
+    def test_closing_recovers_one_recipient_per_empty_brief(self):
+        expected = self.report()
+        self.split_briefs()
+        self.assertEqual(self.report(), expected)
+        self.info["posts"][3].update(to=[], text="@reviewer\t\n检查修复")
+        self.assertEqual(self.report(), expected)
+        self.assertEqual(self.brief["to"], [])
+        self.info["posts"].pop(3)
+        with self.assertRaisesRegex(ValueError, "缺有效成员回执 reviewer"):
+            self.report()
+
+    def test_closing_prefers_explicit_brief_recipients_and_rejects_malformed_to(self):
+        self.split_briefs()
+        self.brief.update(to=["worker"], text="@reviewer 检查修复")
+        self.assertEqual(self.report()["done"], 7)
+        self.brief["text"] = "@worker 实现修复"
+        for recipients in (["reviewer"], None, False, 0, "", "worker", {"worker": True},
+                           ["worker", None], ["worker", "outsider"]):
+            with self.subTest(to=recipients), mock.patch.dict(self.brief, to=recipients):
+                with self.assertRaisesRegex(ValueError, "缺有效成员回执 worker"):
+                    self.report()
+        del self.brief["to"]
+        with self.assertRaisesRegex(ValueError, "缺有效成员回执 worker"):
+            self.report()
+
+    def test_closing_rejects_ambiguous_or_invalid_empty_brief_text(self):
+        self.split_briefs()
+        for text in (None, [], "", "@worker", "@worker \t\n", " @worker 做任务", "转发 @worker 做任务",
+                     "@@worker 做任务", "@worker-x 做任务", "@worker.2 做任务", "@worker：做任务",
+                     "@Worker 做任务", "@outsider 做任务", "@worker @reviewer 做任务",
+                     "@worker @outsider 做任务", "@worker 做任务\n@reviewer 验收"):
+            with self.subTest(text=text), mock.patch.dict(self.brief, text=text):
+                with self.assertRaisesRegex(ValueError, "缺有效成员回执 worker"):
+                    self.report()
+        del self.brief["text"]
+        with self.assertRaisesRegex(ValueError, "缺有效成员回执 worker"):
+            self.report()
+
+    def test_closing_empty_brief_still_requires_current_coordinator_and_order(self):
+        self.split_briefs()
+        for changes in (dict(agent="worker"), dict(agent="outsider"), dict(kind=None), dict(kind="done"),
+                        dict(time="2025-12-31T23:59:59Z"), dict(time="invalid"),
+                        dict(seq=True), dict(seq=None), dict(seq=5), dict(seq=6)):
+            with self.subTest(changes=changes), mock.patch.dict(self.brief, changes):
+                with self.assertRaisesRegex(ValueError, "缺有效成员回执 worker"):
+                    self.report()
+        self.responses["herdr/chat/turns?pane=reviewer"]["session_id"] = "worker-session"
+        with self.assertRaisesRegex(ValueError, "Swarm 成员会话重复"):
+            self.report()
+
     def test_closing_rejects_member_text_without_done_kind(self):
         del self.worker["kind"]
         with self.assertRaisesRegex(ValueError, "缺有效成员回执 worker"):

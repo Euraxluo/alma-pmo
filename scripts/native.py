@@ -389,6 +389,18 @@ def local_squad(data, squad_id, members):
     return squad
 
 
+def swarm_brief_for(post, run, name):
+    recipients = post.get("to")
+    if post.get("kind") != "brief" or type(post.get("seq")) is not int or not isinstance(recipients, list):
+        return False
+    if recipients:
+        return name in recipients and all(recipient in run["members"] for recipient in recipients)
+    # 重启后原生简报可能只保留正文开头的点名，多个点名无法确认唯一收件人。
+    text = post.get("text")
+    return (isinstance(text, str) and re.match(rf"@{re.escape(name)}\s+\S", text) is not None
+            and re.search(r"(?<![A-Za-z0-9_])@", text[1:]) is None)
+
+
 def swarm_rework_instruction(post, run, name):
     recipients = post.get("to")
     body = post.get("text")
@@ -444,8 +456,7 @@ def swarm_report(data, run, team_id, spaces, closing):
         if closing:
             briefs = [post["seq"] for post in info["posts"]
                       if post.get("agent") == "coordinator" and current(post)
-                      and ((post.get("kind") == "brief" and name in (post.get("to") or []))
-                           or swarm_rework_instruction(post, run, name))]
+                      and (swarm_brief_for(post, run, name) or swarm_rework_instruction(post, run, name))]
             require(identity.get("session_id") and member["state"] in ("waiting", "done", "idle", "stopped")
                     and last.get("kind") == "done" and current(last) and "coordinator" in last.get("to", []) and briefs
                     and max(briefs) < last["seq"] < report["done"] and "[done]" in last["text"]

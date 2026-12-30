@@ -1,6 +1,6 @@
 {
   "name": "alma-pmo",
-  "version": "3.3.5",
+  "version": "3.3.6",
   "runtime_schema": 3,
   "pmo": {
     "slug": "pmo",
