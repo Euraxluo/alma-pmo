@@ -389,20 +389,36 @@ def local_squad(data, squad_id, members):
     return squad
 
 
-def swarm_brief_recipients(post, run):
+def swarm_timestamp(value):
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed.tzinfo else None
+
+
+def swarm_brief_recipients(post, run, members):
+    """本轮 brief 收件人：显式有效列表优先，空列表只用原生 member brief 逐字精确恢复。"""
+    seq = post.get("seq")
+    message = f"本轮协调者 brief 无效，seq={seq}"
+    require(type(seq) is int, message)
     recipients = post.get("to")
-    if type(post.get("seq")) is not int or not isinstance(recipients, list):
-        return []
+    require(isinstance(recipients, list), message)
     if recipients:
-        return recipients if all(name in run["members"] for name in recipients) else []
-    # 重启后仅凭开头的唯一点名恢复收件人，正文只豁免明确的回报指令。
+        require(all(isinstance(name, str) and name in run["members"] for name in recipients)
+                and len(set(recipients)) == len(recipients), message)
+        return recipients
     text = post.get("text")
-    head = re.match(r"@(\S+)\s+(?=\S)", text) if isinstance(text, str) else None
-    if not head or head[1] not in run["members"]:
-        return []
-    remaining = re.sub(r"""(?<![A-Za-z0-9_.@-])(?:post\s+['"`]?|to\s+|所有报告只\s+)"""
-                       r"@coordinator(?:\.(?=\s|$)|(?![\w.@-]))", "", text[head.end():])
-    return [head[1]] if "@" not in remaining else []
+    matches = []
+    if isinstance(text, str):
+        for name in run["members"]:
+            brief = (members.get(name) or {}).get("brief")
+            if isinstance(brief, str) and brief and text == "@" + name + " " + brief:
+                matches.append(name)
+    require(len(matches) == 1, message)
+    return matches
 
 
 def swarm_rework_instruction(post, run, name):
@@ -448,13 +464,18 @@ def swarm_report(data, run, team_id, spaces, closing):
                     post["seq"] == report["done"] and current(post) for post in info["posts"]), "缺少协调者结算")
         briefs = {name: [] for name in run["members"]}
         for post in info["posts"]:
-            if post.get("agent") != "coordinator" or not current(post):
+            if post.get("agent") != "coordinator":
                 continue
             if post.get("kind") == "brief":
-                recipients = swarm_brief_recipients(post, run)
-                require(recipients, f"本轮协调者 brief 无效，seq={post.get('seq')}")
-            else:
+                stamp = swarm_timestamp(post.get("time"))
+                require(stamp, f"本轮协调者 brief 无效，seq={post.get('seq')}")
+                if stamp < started:
+                    continue
+                recipients = swarm_brief_recipients(post, run, members)
+            elif current(post):
                 recipients = [name for name in briefs if swarm_rework_instruction(post, run, name)]
+            else:
+                continue
             for name in recipients:
                 briefs[name].append(post["seq"])
     for name, member in members.items():

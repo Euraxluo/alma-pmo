@@ -23,11 +23,16 @@ class SwarmReportTests(unittest.TestCase):
                            text="@coordinator [done]")
         self.reviewer = dict(self.worker, agent="reviewer", seq=6)
         self.settlement = dict(agent="coordinator", kind="done", seq=7, text="[done]")
+        self.briefs = dict(
+            worker="实现修复，完成后 post @coordinator [done]. Only when tests pass, mark done. "
+                   "send results to @coordinator.",
+            reviewer="检查修复，send results to @coordinator. Keep findings factual.")
         self.info = dict(
             swarm=dict(id=self.team_id, workspaceId="ws", createdAt="2026-01-01T00:01:00Z",
                        done=dict(seq=7)),
-            members=[dict(name="coordinator", pane="lead"), dict(name="worker", pane="worker", state="waiting"),
-                     dict(name="reviewer", pane="reviewer", state="idle")],
+            members=[dict(name="coordinator", pane="lead"),
+                     dict(name="worker", pane="worker", state="waiting", brief=self.briefs["worker"]),
+                     dict(name="reviewer", pane="reviewer", state="idle", brief=self.briefs["reviewer"])],
             posts=[dict(agent="worker", seq=1), dict(agent="reviewer", seq=2), self.brief,
                    dict(agent="coordinator", seq=4, to=["worker", "reviewer"], text="普通帖"),
                    self.worker, self.reviewer, self.settlement],
@@ -123,6 +128,40 @@ class SwarmReportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "缺有效成员回执 author"):
             self.report()
 
+    def test_rework_rejects_brief_with_invalid_time(self):
+        instruction = self.rework_with_instruction()
+        self.info["posts"][-1]["seq"] = self.info["swarm"]["done"]["seq"] = 39
+        for stamp in (None, "invalid", "2026-01-01T00:03:00", 1767225720):
+            with self.subTest(stamp=stamp):
+                brief = dict(instruction, kind="brief", seq=38, to=self.run["members"], time=stamp)
+                if stamp is None:
+                    del brief["time"]
+                self.info["posts"].insert(-1, brief)
+                with self.assertRaisesRegex(ValueError, "本轮协调者 brief 无效，seq=38"):
+                    self.report()
+                self.info["posts"].remove(brief)
+
+    def test_rework_recovers_empty_brief_from_exact_native_member_brief(self):
+        instruction = self.rework_with_instruction()
+        self.info["posts"].remove(instruction)
+        self.info["members"][1:] = [dict(name=name, pane=name, state="waiting", brief=name + " 返工 " +
+                                        "@coordinator. 完成后回报")
+                                    for name in self.run["members"]]
+        receipts = self.info["posts"][-4:-1]
+        settlement = self.info["posts"][-1]
+        for post, seq in zip(receipts, (38, 39, 40)):
+            post["seq"] = seq
+        settlement["seq"] = self.info["swarm"]["done"]["seq"] = 41
+        self.info["posts"][-1:-1] = [
+            dict(self.brief, seq=seq, time=self.run["started"], to=[],
+                 text="@" + name + " " + name + " 返工 @coordinator. 完成后回报")
+            for seq, name in enumerate(self.run["members"], 35)
+        ]
+        report = self.report()
+        self.assertEqual(report["done"], 41)
+        self.assertEqual({name: member["seq"] for name, member in report["members"].items()},
+                         dict(author=38, protocol=39, privacy=40))
+
     def test_rework_rejects_settlement_before_member_receipt(self):
         self.rework_with_instruction()
         privacy, settlement = self.info["posts"][-2:]
@@ -155,7 +194,8 @@ class SwarmReportTests(unittest.TestCase):
                         del post["time"]
                     else:
                         post["time"] = stamp
-                    with self.assertRaisesRegex(ValueError, "缺少协调者结算|缺有效成员回执"):
+                    with self.assertRaisesRegex(ValueError, "缺少协调者结算|缺有效成员回执|"
+                                                           "本轮协调者 brief 无效"):
                         self.report()
 
     def test_cross_task_reuse_rejected(self):
@@ -195,13 +235,16 @@ class SwarmReportTests(unittest.TestCase):
         self.assertEqual(self.report()["done"], 8)
         for changes in (dict(to=["worker", "outsider"]), dict(to=["worker", None]),
                         dict(to=["outsider"]), dict(to=None), dict(to="worker"),
+                        dict(to=["worker", "worker"]),
                         dict(to=[], text="@worker and @coordinator 追加任务"),
                         dict(seq=None), dict(seq=True), dict(to=[], seq=None), dict(to=[], seq=True)):
             with self.subTest(changes=changes), mock.patch.dict(later, changes):
                 with self.assertRaisesRegex(ValueError, "本轮协调者 brief 无效"):
                     self.report()
-        for recipients in (["worker"], []):
-            with self.subTest(to=recipients), mock.patch.dict(later, to=recipients):
+        # 后续合法 brief（显式列表或原生 brief 精确恢复）仍作废 worker 的旧回执。
+        for change in (dict(to=["worker"], text="@worker 追加任务"),
+                       dict(to=[], text="@worker " + self.briefs["worker"])):
+            with self.subTest(change=change), mock.patch.dict(later, change):
                 with self.assertRaisesRegex(ValueError, "缺有效成员回执 worker"):
                     self.report()
         del later["to"]
@@ -212,66 +255,103 @@ class SwarmReportTests(unittest.TestCase):
         self.assertEqual(self.report()["done"], 8)
 
     def split_briefs(self):
-        self.brief.update(to=[], text="@worker 实现修复")
-        self.info["posts"][3] = dict(self.brief, seq=4, to=["reviewer"], text="@reviewer 检查修复")
+        self.brief.update(to=[], text="@worker " + self.briefs["worker"])
+        self.info["posts"][3] = dict(self.brief, seq=4, to=[], text="@reviewer " + self.briefs["reviewer"])
 
-    def test_closing_recovers_one_recipient_per_empty_brief(self):
+    def test_closing_recovers_empty_brief_from_exact_native_member_brief(self):
         expected = self.report()
         self.split_briefs()
         self.assertEqual(self.report(), expected)
-        self.info["posts"][3].update(to=[], text="@reviewer\t\n检查修复")
-        self.assertEqual(self.report(), expected)
+        self.assertIn("@coordinator [done]. Only when", self.brief["text"])
+        self.assertIn("send results to @coordinator.", self.brief["text"])
+        self.assertIn("to @coordinator. Keep", self.info["posts"][3]["text"])
         self.assertEqual(self.brief["to"], [])
+        self.assertEqual(self.report()["members"]["worker"]["seq"], 5)
         self.info["posts"].pop(3)
         with self.assertRaisesRegex(ValueError, "缺有效成员回执 reviewer"):
             self.report()
 
-    def test_closing_recovers_empty_briefs_with_coordinator_reporting_instructions(self):
-        expected = self.report()
+    def test_closing_explicit_recipient_list_ignores_text(self):
         self.split_briefs()
-        self.info["posts"][3].update(
-            to=[], text="@reviewer 只读复验。所有报告只 @coordinator，send results to @coordinator.")
-        for quote in ("", "'", '"', "`"):
-            with self.subTest(quote=quote):
-                self.brief["text"] = f"@worker 实现修复，post \t{quote}@coordinator [done] 实测结果{quote}"
-                self.assertEqual(self.report(), expected)
+        self.brief.update(to=["worker"], text="@reviewer " + self.briefs["reviewer"])
+        self.assertEqual(self.report()["members"]["worker"]["seq"], 5)
+        self.brief.update(to=["reviewer"], text="@worker " + self.briefs["worker"])
+        with self.assertRaisesRegex(ValueError, "缺有效成员回执 worker"):
+            self.report()
 
-    def test_closing_rejects_coordinator_without_reporting_prefix(self):
+    def test_closing_rejects_inexact_native_member_brief_match(self):
         self.split_briefs()
-        for prefix in ("& ", "、", "and ", "完成后向 ", "遇阻通知 ", "repost ", "into ", "post: ",
-                       "post", "to '", "所有报告 ", "所有报告只`", "re-post ", "send.to "):
-            with self.subTest(prefix=prefix):
-                self.brief["text"] = f"@worker {prefix}@coordinator 做任务，post @coordinator [done]"
-                with self.assertRaisesRegex(ValueError, "本轮协调者 brief 无效"):
+        brief = self.briefs["worker"]
+        for text in (None, 123, [], {}, "", brief, "@worker", "@worker \t\n" + brief,
+                     "@worker " + brief + " ", "@worker " + brief.rstrip("."),
+                     "@worker  " + brief, "@worker\t" + brief, "@worker" + brief,
+                     "@worker " + brief.upper(), "@worker " + self.briefs["reviewer"],
+                     "@reviewer " + brief, "@coordinator " + brief, "@outsider " + brief,
+                     "@worker-x " + brief, "@worker.2 " + brief, "@worker\n" + brief):
+            with self.subTest(text=text), mock.patch.dict(self.brief, text=text):
+                with self.assertRaisesRegex(ValueError, "本轮协调者 brief 无效，seq=3"):
                     self.report()
+        del self.brief["text"]
+        with self.assertRaisesRegex(ValueError, "本轮协调者 brief 无效，seq=3"):
+            self.report()
 
-    def test_closing_accepts_sentence_period_after_coordinator(self):
+    def test_closing_rejects_missing_empty_or_nonstring_member_brief(self):
         self.split_briefs()
-        for suffix in (". Only when tests pass, mark done.", ".\nReport blockers.", "."):
-            with self.subTest(suffix=suffix):
-                self.brief["text"] = f"@worker Send results to @coordinator{suffix}"
-                self.assertEqual(self.report()["members"]["worker"]["seq"], 5)
-
-    def test_closing_rejects_extra_mentions_despite_coordinator_instructions(self):
-        self.split_briefs()
-        for mention in ("@worker", "@reviewer", "@outsider", "@@coordinator", "@Coordinator",
-                        "@coordinator2", "@coordinator-x", "@coordinator_x", "@coordinator.2",
-                        "@coordinator.x", "@coordinator.. Only when", "@coordinator.,", "@coordinator@reviewer"):
-            with self.subTest(mention=mention):
-                self.brief["text"] = f"@worker post @coordinator [done]，send results to {mention}。"
-                with self.assertRaisesRegex(ValueError, "本轮协调者 brief 无效"):
+        worker = self.info["members"][1]
+        for value in (None, "", 0, False, ["实现修复"], dict(text=self.briefs["worker"]),
+                      " " + self.briefs["worker"], self.briefs["worker"].replace(".", "")):
+            with self.subTest(brief=value):
+                worker["brief"] = value
+                with self.assertRaisesRegex(ValueError, "本轮协调者 brief 无效，seq=3"):
                     self.report()
+        del worker["brief"]
+        with self.assertRaisesRegex(ValueError, "本轮协调者 brief 无效，seq=3"):
+            self.report()
+        worker["brief"] = self.briefs["worker"]
+        self.assertEqual(self.report()["members"]["worker"]["seq"], 5)
+
+    def test_closing_rejects_brief_with_invalid_time_instead_of_skipping(self):
+        for stamp in (None, "", "invalid", "2026-01-01T00:02:00", 1767225720, True, []):
+            with self.subTest(stamp=stamp):
+                if stamp is None:
+                    del self.brief["time"]
+                else:
+                    self.brief["time"] = stamp
+                with self.assertRaisesRegex(ValueError, "本轮协调者 brief 无效，seq=3"):
+                    self.report()
+        self.brief["time"] = "2026-01-01T00:02:00Z"
+
+    def test_closing_invalid_current_brief_blocks_stale_acknowledgments(self):
+        later = dict(self.brief, seq=6, to=["reviewer"], time="invalid")
+        self.info["posts"].append(later)
+        self.reviewer["seq"] = 7
+        self.settlement["seq"] = self.info["swarm"]["done"]["seq"] = 8
+        with self.assertRaisesRegex(ValueError, "本轮协调者 brief 无效，seq=6"):
+            self.report()
+        later["time"] = "2026-01-01T00:02:00"
+        with self.assertRaisesRegex(ValueError, "本轮协调者 brief 无效，seq=6"):
+            self.report()
+        del later["time"]
+        with self.assertRaisesRegex(ValueError, "本轮协调者 brief 无效，seq=6"):
+            self.report()
+        # 合法 time 早于本轮 started 的旧轮 brief 不参与本轮。
+        later.update(time="2025-12-31T23:59:59Z", to=["outsider"])
+        self.assertEqual(self.report()["done"], 8)
 
     def test_closing_prefers_explicit_brief_recipients_and_rejects_malformed_to(self):
         self.split_briefs()
         self.brief.update(to=["worker"], text="@reviewer 检查修复")
         self.assertEqual(self.report()["done"], 7)
         self.brief["text"] = "@worker 实现修复"
+        self.brief["to"] = ["worker", "worker"]
+        with self.assertRaisesRegex(ValueError, "本轮协调者 brief 无效"):
+            self.report()
         self.brief["to"] = ["reviewer"]
         with self.assertRaisesRegex(ValueError, "缺有效成员回执 worker"):
             self.report()
         for recipients in (None, False, 0, "", "worker", {"worker": True},
-                           ["worker", None], ["worker", "outsider"]):
+                           ["worker", None], ["worker", "outsider"], ["worker", "worker"],
+                           ["worker", 1], [None], ["coordinator"]):
             with self.subTest(to=recipients), mock.patch.dict(self.brief, to=recipients):
                 with self.assertRaisesRegex(ValueError, "本轮协调者 brief 无效"):
                     self.report()
@@ -279,27 +359,14 @@ class SwarmReportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "本轮协调者 brief 无效"):
             self.report()
 
-    def test_closing_rejects_ambiguous_or_invalid_empty_brief_text(self):
-        self.split_briefs()
-        for text in (None, [], "", "@worker", "@worker \t\n", " @worker 做任务", "转发 @worker 做任务",
-                     "@@worker 做任务", "@worker-x 做任务", "@worker.2 做任务", "@worker：做任务",
-                     "@Worker 做任务", "@outsider 做任务", "@worker @reviewer 做任务",
-                     "@coordinator @worker 做任务", "@worker @coordinator 做任务",
-                     "@worker @outsider 做任务", "@worker 做任务\n@reviewer 验收"):
-            with self.subTest(text=text), mock.patch.dict(self.brief, text=text):
-                with self.assertRaisesRegex(ValueError, "本轮协调者 brief 无效"):
-                    self.report()
-        del self.brief["text"]
-        with self.assertRaisesRegex(ValueError, "本轮协调者 brief 无效"):
-            self.report()
-
     def test_closing_empty_brief_still_requires_current_coordinator_and_order(self):
         self.split_briefs()
         for changes in (dict(agent="worker"), dict(agent="outsider"), dict(kind=None), dict(kind="done"),
-                        dict(time="2025-12-31T23:59:59Z"), dict(time="invalid"),
-                        dict(seq=5), dict(seq=6)):
+                        dict(time="2025-12-31T23:59:59Z"), dict(seq=5), dict(seq=6),
+                        dict(to=None), dict(to="worker"), dict(seq=None), dict(seq=True)):
             with self.subTest(changes=changes), mock.patch.dict(self.brief, changes):
-                with self.assertRaisesRegex(ValueError, "缺有效成员回执 worker"):
+                with self.assertRaisesRegex(ValueError, "缺少协调者结算|缺有效成员回执 worker|"
+                                                       "本轮协调者 brief 无效"):
                     self.report()
         self.responses["herdr/chat/turns?pane=reviewer"]["session_id"] = "worker-session"
         with self.assertRaisesRegex(ValueError, "Swarm 成员会话重复"):
