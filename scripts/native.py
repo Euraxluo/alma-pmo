@@ -395,10 +395,12 @@ def swarm_brief_for(post, run, name):
         return False
     if recipients:
         return name in recipients and all(recipient in run["members"] for recipient in recipients)
-    # 重启后原生简报可能只保留正文开头的点名，多个点名无法确认唯一收件人。
+    # 重启后仅凭开头的唯一点名恢复收件人，正文中的独立 @coordinator 是回报说明。
     text = post.get("text")
-    return (isinstance(text, str) and re.match(rf"@{re.escape(name)}\s+\S", text) is not None
-            and re.search(r"(?<![A-Za-z0-9_])@", text[1:]) is None)
+    if not isinstance(text, str) or not re.match(rf"@{re.escape(name)}\s+[^\s@]", text):
+        return False
+    remaining = re.sub(r"(?<![\w.@-])@coordinator(?:\.(?=\s|$)|(?![\w.@-]))", "", text[1:])
+    return re.search(r"(?<![A-Za-z0-9_])@", remaining) is None
 
 
 def swarm_rework_instruction(post, run, name):

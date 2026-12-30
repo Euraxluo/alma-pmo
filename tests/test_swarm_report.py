@@ -187,6 +187,31 @@ class SwarmReportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "缺有效成员回执 reviewer"):
             self.report()
 
+    def test_closing_recovers_empty_briefs_with_coordinator_reporting_instructions(self):
+        expected = self.report()
+        self.split_briefs()
+        self.brief["text"] = "@worker 实现修复，完成后向 @coordinator [done] 回报实测结果。"
+        self.info["posts"][3].update(
+            to=[], text="@reviewer 只读复验。遇阻通知 @coordinator，完成后发送：\n@coordinator [done] 验证结果。")
+        self.assertEqual(self.report(), expected)
+
+    def test_closing_accepts_sentence_period_after_coordinator(self):
+        self.split_briefs()
+        for suffix in (". Only when tests pass, mark done.", ".\nReport blockers.", "."):
+            with self.subTest(suffix=suffix):
+                self.brief["text"] = f"@worker Send results to @coordinator{suffix}"
+                self.assertEqual(self.report()["members"]["worker"]["seq"], 5)
+
+    def test_closing_rejects_extra_mentions_despite_coordinator_instructions(self):
+        self.split_briefs()
+        for mention in ("@worker", "@reviewer", "@outsider", "@@coordinator", "@Coordinator",
+                        "@coordinator2", "@coordinator-x", "@coordinator_x", "@coordinator.2",
+                        "@coordinator.x", "@coordinator.. Only when", "@coordinator.,", "@coordinator@reviewer"):
+            with self.subTest(mention=mention):
+                self.brief["text"] = f"@worker 完成后发 @coordinator [done]，另通知 {mention}。"
+                with self.assertRaisesRegex(ValueError, "缺有效成员回执 worker"):
+                    self.report()
+
     def test_closing_prefers_explicit_brief_recipients_and_rejects_malformed_to(self):
         self.split_briefs()
         self.brief.update(to=["worker"], text="@reviewer 检查修复")
@@ -206,6 +231,7 @@ class SwarmReportTests(unittest.TestCase):
         for text in (None, [], "", "@worker", "@worker \t\n", " @worker 做任务", "转发 @worker 做任务",
                      "@@worker 做任务", "@worker-x 做任务", "@worker.2 做任务", "@worker：做任务",
                      "@Worker 做任务", "@outsider 做任务", "@worker @reviewer 做任务",
+                     "@coordinator @worker 做任务", "@worker @coordinator 做任务",
                      "@worker @outsider 做任务", "@worker 做任务\n@reviewer 验收"):
             with self.subTest(text=text), mock.patch.dict(self.brief, text=text):
                 with self.assertRaisesRegex(ValueError, "缺有效成员回执 worker"):
